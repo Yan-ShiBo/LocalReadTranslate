@@ -15,7 +15,7 @@ Keep the GitHub links in both places: metadata makes them appear in Greasy Fork'
 
 选中网页上的文本后，可以直接：
 
-- `Read`：英文含公式时先读正文，同时后台处理公式；播放到公式处如果还没处理好再等待，然后继续交给 Kokoro TTS 朗读
+- `Read`：支持直接中英混读，未启动 Ollama 也能朗读中文、英文及混排正文并本地规则读公式；开启 Ollama 时后台渐进生成复杂公式口语读法，由本机 Qwen3-TTS（`faster-qwen3-tts` CUDA Graph 流式加速）实时朗读
 - `Translate`：先选择本地 Ollama 或项目服务器，再使用本地中介为该来源实际发现的生成模型；不显示静态、跨来源或 embedding/reranking 选项
 - `Copy`：不翻译；MathJax/MathML/KaTeX 公式会尽量扩展到完整公式框。仅选中一个公式时输出适合 Word/WPS 自带公式编辑框的裸 LaTeX，并兼容矩阵语法；带正文或多个公式的选区保留段落及 `$...$` / `$$...$$` 包装
 - UI 使用原生 DOM API 构建，不使用 `innerHTML` 等 HTML 字符串注入，以兼容 Gemini 等启用 Trusted Types 的页面
@@ -43,7 +43,9 @@ Keep the GitHub links in both places: metadata makes them appear in Greasy Fork'
 
 ## 重要：需要本地服务
 
-当前用户脚本版本为 `1.15.13`（FastAPI 仍为 `1.7.21`）。它不是单独安装就能工作的云端脚本：浏览器端的朗读和翻译需要本项目的本地 FastAPI 中介服务；选区 **Copy** 的公式兼容处理在浏览器本地完成。
+当前用户脚本版本为 `1.16.0`（配套 FastAPI `1.8.0`）。它不是单独安装就能工作的云端脚本：浏览器端的朗读和翻译需要本项目的本地 FastAPI 中介服务；选区 **Copy** 的公式兼容处理在浏览器本地完成。
+
+`1.16.0`（配套 FastAPI `1.8.0`）升级为 `Qwen3-TTS-12Hz-1.7B-CustomVoice` + `faster-qwen3-tts` CUDA Graph 流式加速（句内实时吐出音频，移除双段缓存卡顿），支持 `GET /voices` 动态发现音色、未开 Ollama 时的纯正文朗读与本地公式规则回退、默认 Ollama 回退更新为 `qwen3.5:9b`，并修复托盘启动时不再阻塞等待远程 SSH 或弹出超时提示；同时服务端兼容映射旧版 Kokoro 音色 ID。
 
 `1.15.13` 修复上一版将源码物理换行带入单公式剪贴板的回归，避免一个公式在 WPS 粘贴后被拆成多条。只对单公式最终复制单行化，源码/规范文本及正文或多个公式的段落保持不变；安全移除真正的 `%` 注释，保留 `\%`、`\verb` 中的百分号与 `\\` 矩阵行命令，不把命令和后续字母拼成新命令。用户样例现在复制为单行 `\mathcal{L}_{F_p}B =\nabla B(x,\mathbf{b})^\top f(x,p(x)).`。升级 Tampermonkey 中实际安装的脚本并刷新网页即可，无需启动模型或更换 `1.7.21` 后台。
 
@@ -62,13 +64,11 @@ Keep the GitHub links in both places: metadata makes them appear in Greasy Fork'
 `1.15.7` 修复 ChatGPT 网页的公式复制：从外层 `data-math-source` 或带标签的数学容器读取原始 LaTeX。只选中公式的一部分时也保留完整源码，避免根号、分式、上下标被压成普通文字。
 
 1. 按项目 README 完成环境安装，并至少启动本地 FastAPI 服务。
-2. `Read` 需要 Kokoro TTS 环境；Kokoro 会在第一次朗读时按需加载，不会因仅启动 API 或仅使用远程翻译而占用本地 GPU。
+2. `Read` 需要 Qwen3-TTS 环境（`faster-qwen3-tts`）；模型会在第一次朗读时按需加载，不会因仅启动 API 或仅使用远程翻译而占用本地朗读 GPU。
 3. 本机翻译需要安装 Ollama 并拉取本地模型，例如：
 
 ```powershell
-ollama pull translategemma:4b
-# 可选更大模型
-ollama pull qwen3:14b
+ollama pull qwen3.5:9b
 ```
 
 4. 如果只使用项目服务器翻译，本机可以不安装 Ollama；在网页 Translation 中选择 **Project Server**，未连接时点击 **Connect** 打开托盘窗口，保存并连接后只显示服务器实际存在的生成模型。
@@ -82,7 +82,7 @@ conda run -n kokoro-tts python -E windows_startup.py install-menu
 
 第一条修复当前用户协议，第二条创建 **Local Read & Translate** 开始菜单快捷方式，并只移除确认属于本项目的旧 **Kokoro TTS** 快捷方式。两处都使用绝对路径；移动项目后需要重新执行。协议注册在 `HKCU` 下，不需要管理员权限。项目启动器使用 `-E` 隔离外部 `PYTHONHOME`/`PYTHONPATH`，但不会修改这些系统设置。网页发起协议操作时，浏览器可能要求确认打开外部应用；协议只支持无参数的 `start`、`ollama`、`remote` 三个固定操作，不携带远程凭据或模型参数。
 
-后端省略模型参数时，翻译、朗读稿准备和复杂公式口语化可回退到 `translategemma:4b`；网页不会把这个回退值伪装成已安装模型。可通过 `OLLAMA_TRANSLATE_MODEL`、`OLLAMA_READ_MODEL`、`OLLAMA_FORMULA_MODEL` 覆盖后端回退。Advanced 里的 **Load & keep / Keep loaded** 会在当前来源常驻模型；运行中显示 **Unload**，只有 stale pin 时显示 **Remove keep-alive**。清除 stale pin 不发送生成请求，因此不会为了卸载而重新加载模型。4B 模型的翻译和公式朗读不参考上下文；14B 模型会保留更多上下文。使用 `qwen3:14b`、QwQ、DeepSeek-R1 等推理模型时，服务端会自动向 Ollama 传入 `think: false`。
+后端省略模型参数时，翻译、朗读稿准备和复杂公式口语化默认回退到 `qwen3.5:9b`；网页不会把这个回退值伪装成已安装模型。可通过 `OLLAMA_TRANSLATE_MODEL`、`OLLAMA_READ_MODEL`、`OLLAMA_FORMULA_MODEL` 覆盖后端回退。Advanced 里的 **Load & keep / Keep loaded** 会在当前来源常驻模型；运行中显示 **Unload**，只有 stale pin 时显示 **Remove keep-alive**。清除 stale pin 不发送生成请求，因此不会为了卸载而重新加载模型。4B 模型不参考上下文，9B/14B 模型按体量保留上下文。使用 `qwen3.5:9b`、`qwen3`、QwQ、DeepSeek-R1 等推理模型时，服务端会自动向 Ollama 传入 `think: false`。
 数学符号读法可在项目的 `config/math_glossary.json` 中调整，当前覆盖箭头、上下标、集合、逻辑、求和、积分、偏导等常见论文符号。
 
 ## 隐私说明
@@ -107,7 +107,7 @@ http://127.0.0.1:5000
 
 ### 公式粘贴到 WPS 后多出圆括号、方括号或空矩阵列
 
-先确认 Tampermonkey 已安装 `1.15.13`，刷新网页，再仅选中一个公式，点击本脚本浮动工具条中的 **Copy**，等待 **Copied** 后粘贴到 Word/WPS 自带公式编辑框并转换为专业格式。若该版本提供输入格式选择，选 LaTeX；不同版本不保证自动互认，也不要求寻找界面中不存在的切换。新版单公式剪贴板不含物理换行，并保留公式包装边界、网页复制事件隔离及 TeX 命令修复；显示失败时不要把旧剪贴板内容当作本次结果。
+先确认 Tampermonkey 已安装 `1.16.0`（或 `>= 1.15.13`），刷新网页，再仅选中一个公式，点击本脚本浮动工具条中的 **Copy**，等待 **Copied** 后粘贴到 Word/WPS 自带公式编辑框并转换为专业格式。若该版本提供输入格式选择，选 LaTeX；不同版本不保证自动互认，也不要求寻找界面中不存在的切换。新版单公式剪贴板不含物理换行，并保留公式包装边界、网页复制事件隔离及 TeX 命令修复；显示失败时不要把旧剪贴板内容当作本次结果。
 
 单公式复制会识别完整公式的 `$...$`、`$$...$$`、`\(...\)` 或 `\[...\]` 包装；网页源码已带包装、提取后又套一层时，也会规范化后输出裸 LaTeX。比如上面的公式应复制为 `\sigma_0,\sigma_1,\ldots,\sigma_m\in\Sigma[x]`，不要删除其中的 `[x]`。同时把 `bmatrix` 等带括号矩阵转成等价的 `\left...\begin{matrix}...\end{matrix}\right...`，并在矩阵等环境中将 `\\[2mm]` 这样的合法行距写法转换成普通 `\\` 换行。数学上的括号和矩阵行列仍然保留。
 
@@ -130,7 +130,7 @@ http://127.0.0.1:5000/health
 
 ### 本机模型没有出现在列表
 
-在 Translation 中选择 **Local Ollama**；离线时点击 **Start** 请求托盘启动本地 Ollama。在线但列表为空时，先拉取生成模型。网页不会显示不可达 daemon 的静态默认项，也不会混入服务器模型；发现模型后可在 Advanced 中使用 **Load & keep**。Kokoro 与 Ollama 独立，只会在第一次 `Read` 时加载。
+在 Translation 中选择 **Local Ollama**；离线时点击 **Start** 请求托盘启动本地 Ollama。在线但列表为空时，先拉取生成模型。网页不会显示不可达 daemon 的静态默认项，也不会混入服务器模型；发现模型后可在 Advanced 中使用 **Load & keep**。Qwen3-TTS 与 Ollama 独立，只会在第一次 `Read` 时加载。
 
 ### 翻译健康检测失败
 

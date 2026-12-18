@@ -111,10 +111,13 @@ def test_stream_session_prefetches_first_webm_chunk_before_pipeline_finishes():
         encoder_factory=lambda sample_rate: encoder,
     )
 
+    started = time.perf_counter()
     session.start()
     first = session.read_first_chunk()
+    elapsed = time.perf_counter() - started
 
     assert first.startswith(b"\x1aE\xdf\xa3")
+    assert elapsed < 0.5
     assert pipeline.finished is False
     pipeline.release_second_segment.set()
     session.close()
@@ -168,6 +171,48 @@ def test_stream_session_writes_silence_only_between_segments():
 
     assert [len(write) for write in encoder.writes] == [2, 100, 1]
     np.testing.assert_array_equal(encoder.writes[1], np.zeros(100))
+
+
+class IntraUtteranceStreamingModel:
+    def __init__(self):
+        self.stream_calls = []
+        self.nonstream_calls = []
+
+    def generate_custom_voice_streaming(self, text, language, speaker, chunk_size=8):
+        self.stream_calls.append((text, language, speaker, chunk_size))
+        yield np.array([1.0, 2.0], dtype=np.float32), 1000, {"is_final": False}
+        yield np.array([3.0], dtype=np.float32), 1000, {"is_final": True}
+
+    def generate_custom_voice(self, text, language, speaker):
+        self.nonstream_calls.append((text, language, speaker))
+        return [np.array([4.0, 5.0], dtype=np.float32)], 1000
+
+
+def test_qwen3_pipeline_stream_segments_skips_silence_within_same_utterance():
+    model = IntraUtteranceStreamingModel()
+    qwen_pipeline = server.Qwen3TTSPipeline(model, sample_rate=1000, stream_chunk_size=8)
+    encoder = FakeWebMEncoder()
+    session = server.TTSStreamSession(
+        pipeline=qwen_pipeline,
+        text="First sentence. Second sentence.",
+        voice="Vivian",
+        speed=1.0,
+        encoder_factory=lambda sample_rate: encoder,
+        sample_rate=1000,
+        silence_ms=100,
+        fade_ms=0,
+    )
+
+    session.start()
+    session.read_first_chunk()
+    while session.read_chunk():
+        pass
+    session.finish()
+    session.close()
+
+    assert [len(write) for write in encoder.writes] == [2, 1]
+    assert len(model.stream_calls) == 1
+    assert model.nonstream_calls == []
 
 
 def test_stream_endpoint_returns_webm_headers(monkeypatch):

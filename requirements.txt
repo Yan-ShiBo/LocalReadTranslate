@@ -1,5 +1,5 @@
-# Qwen3-TTS 模型
-qwen-tts==0.1.1
+# Qwen3-TTS 模型（含 CUDA Graph 加速与流式支持）
+faster-qwen3-tts>=0.5.4
 modelscope
 
 # API 服务器

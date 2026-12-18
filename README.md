@@ -1,6 +1,6 @@
 # 本地划词听译助手 - Local Selection Read & Translate
 
-> Select text in Chrome, read it aloud with local [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M), or translate it with a model that the local mediator has actually discovered from local or tray-configured Ollama sources.
+> Select text in Chrome, read bilingual Chinese/English content aloud with local [Qwen3-TTS-12Hz-1.7B-CustomVoice](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice) (accelerated with `faster-qwen3-tts` CUDA Graphs), or translate it with a model discovered from local or tray-configured Ollama sources.
 
 [![CI](https://github.com/Yan-ShiBo/LocalReadTranslate/actions/workflows/ci.yml/badge.svg)](https://github.com/Yan-ShiBo/LocalReadTranslate/actions/workflows/ci.yml)
 
@@ -12,10 +12,10 @@
 
 ## ✨ Features
 
-- **Selection read-aloud** — Select text on any webpage → click the floating button → hear natural English speech
-- **Streaming playback** — Chrome uses `/tts/stream` with MediaSource + WebM/Opus for long text, while older browsers fall back to OGG/Opus
+- **Bilingual read-aloud without requiring Ollama** — Select English, Chinese, or mixed prose → hear natural bilingual speech via Qwen3-TTS even when Ollama is offline; formulas fall back to local spoken rules automatically when Ollama is unreachable
+- **True streaming + CUDA Graph acceleration** — Accelerated by `faster-qwen3-tts` CUDA Graphs (`~3.3x–3.6x` realtime on RTX 4070 Ti SUPER) with intra-sentence streaming on `/tts/stream` (MediaSource + WebM/Opus) and no lookahead stall between chunks
 - **Small audio payloads** — `/tts` can return OGG/Opus with `Accept: audio/ogg` or `?format=ogg`; WAV remains the default for compatibility
-- **17 voices** — American male/female + British female, easily switchable
+- **9 built-in voices + dynamic `/voices` discovery** — Switch between `Vivian`, `Serena`, `Uncle_Fu`, `Dylan`, `Eric`, `Ryan`, `Aiden`, `Ono_Anna`, and `Sohee`; the userscript fetches `/voices` dynamically from the backend (with embedded fallback and legacy Kokoro voice alias compatibility on the server)
 - **System tray app** — Runs silently in the background, right-click to control, with optional login auto-start
 - **Backend-driven source choice** — While the mediator is online, Local Ollama and Project Server remain explicit choices; the selected source shows either its one truthful recovery action or only its discovered generation models
 - **Compact translation workflow** — A two-row source rail comes before one source-filtered model selector and one translation test; target language/model residency and read-aloud controls stay in collapsed sections
@@ -47,7 +47,7 @@
 ┌──────────────────────┐       HTTP on loopback       ┌───────────────────────┐
 │ Chrome + Tampermonkey│  ──────────────────────►  │ Local FastAPI broker  │
 │                      │      127.0.0.1:5000      │                       │
-│ Read / Translate     │  ◄──────────────────────  │ /tts → lazy Kokoro   │
+│ Read / Translate     │  ◄──────────────────────  │ /tts → lazy Qwen3-TTS│
 │ Backend status UI    │                            │ /translate → Ollama │
 └──────────────────────┘                            └──────────┬────────────┘
            │ localreadtranslate://              │
@@ -84,17 +84,12 @@ invokes spool cleanup after both successful and failed conversions.
 | OS | Windows 10/11 |
 | GPU | NVIDIA GPU with CUDA support (recommended) |
 | Python | Managed via Conda (Python 3.10) |
-| eSpeak-NG | Required for phonemization |
 | Browser | Chrome + [Tampermonkey](https://www.tampermonkey.net/) |
 | Pandoc 3.x | Required only for the Word/WPS native-formula add-ins |
 
 ## 🚀 Quick Start
 
-### 1. Install eSpeak-NG
-
-Download from [eSpeak-NG Releases](https://github.com/espeak-ng/espeak-ng/releases), install, and **add to system PATH** (usually `C:\Program Files\eSpeak NG`).
-
-### 2. Run Setup
+### 1. Run Setup
 
 ```powershell
 # Clone the repo
@@ -108,7 +103,7 @@ python -E -m pip install torch torchaudio --index-url https://download.pytorch.o
 python -E -m pip install -r requirements.txt
 ```
 
-### 3. Start the Server
+### 2. Start the Server and Ollama
 
 **Option A: System tray app** (recommended)
 - Open **Local Read & Translate** from the Windows Start Menu. `setup.bat` creates or repairs this shortcut and removes an owned legacy **Kokoro TTS** shortcut that still points at an old checkout.
@@ -137,18 +132,16 @@ conda run -n kokoro-tts python -E windows_protocol.py unregister
 For local translation, install [Ollama](https://ollama.com/) and pull a model:
 
 ```powershell
-ollama pull translategemma:4b
-# optional larger model
-ollama pull qwen3:14b
+ollama pull qwen3.5:9b
 ```
 
-The server-side fallback model is `translategemma:4b` for translation, read preparation and formula verbalization; override it with `OLLAMA_TRANSLATE_MODEL`, `OLLAMA_READ_MODEL` or `OLLAMA_FORMULA_MODEL`. The userscript does not display that fallback as an installed model. Its selector is populated only from `/translate/health` models that belong to the explicitly selected, reachable source and are eligible for text generation; obvious embedding/reranking models are excluded. A valid model is remembered independently for each source. If it disappears, discovery may choose another real model from that same source, but never silently switches the translation source. Context passed to Ollama is capped by model size: 4B models ignore reference context for translation and read-time Chinese-to-English conversion, 9B models get moderate context, and 14B or larger models get longer context. Qwen3/QwQ/DeepSeek-R1 style reasoning models are sent to Ollama with top-level `think: false`.
+The server-side fallback model is `qwen3.5:9b` for translation, read preparation and formula verbalization; override it with `OLLAMA_TRANSLATE_MODEL`, `OLLAMA_READ_MODEL` or `OLLAMA_FORMULA_MODEL`. The userscript does not display that fallback as an installed model. Its selector is populated only from `/translate/health` models that belong to the explicitly selected, reachable source and are eligible for text generation; obvious embedding/reranking models are excluded. A valid model is remembered independently for each source. If it disappears, discovery may choose another real model from that same source, but never silently switches the translation source. Context passed to Ollama is capped by model size: 4B models ignore reference context for translation and formula verbalization, 9B models get moderate context, and 14B or larger models get longer context. Qwen3/Qwen3.5/QwQ/DeepSeek-R1 style reasoning models are sent to Ollama with top-level `think: false`.
 
 Use **Keep loaded** in the Translation settings when you plan to translate or read many selections with the same Ollama model. This preloads the model with `keep_alive: -1m` and keeps sending that setting for the pinned model, avoiding repeated first-token delays. Use **Unload** when a model is running. If a pin remains after the model has already left `/api/ps`, Advanced shows **Remove keep-alive** and clears only the mediator pin without loading the model again.
 
 ### Remote Ollama over LAN
 
-Right-click the **Local Read & Translate** tray icon and choose `Remote Service`. The bundled profile is prefilled for `10.12.96.203` but remains disabled by default, so normal startup stays local. Choose one of two connection modes:
+Right-click the **Local Read & Translate** tray icon and choose `Remote Service`. Local service startup does not automatically connect to a remote SSH tunnel or pop up a blocking timeout dialog if the remote server is unreachable; remote connections stay strictly on demand. Choose one of two connection modes:
 
 - `ssh`: uses your SSH agent, default keys, or matching `~/.ssh/config` entry first; an optional key file can be supplied explicitly, and a password is only used as fallback. The app loads system/OpenSSH host keys and rejects an unknown host, then forwards the remote Ollama endpoint through a local tunnel.
 - `api`: connects directly to an Ollama API base URL such as `http://10.12.96.203:11434` without creating a tunnel.
@@ -161,11 +154,11 @@ Direct API mode targets a native Ollama base URL. It does not add API-key header
 
 > SSH host identity is fail-closed: the client calls `load_system_host_keys()` and uses Paramiko `RejectPolicy`. Add a host to `known_hosts` only after verifying its fingerprint through a trusted channel. The configured `10.12.96.203` entry exists on this machine and was verified by a successful real reconnection.
 
-The Kokoro TTS model is loaded lazily on the first Read request. Starting the API or translating through a remote model does not initialize Torch/Kokoro or allocate local GPU memory; `/health` exposes `api_ready` and `tts_model_loaded` separately.
+The Qwen3-TTS model is loaded lazily on the first Read request (including one-time CUDA Graph capture when `faster-qwen3-tts` is enabled). Starting the API or translating through a remote model does not initialize Torch/Qwen3-TTS or allocate local GPU memory; `/health` exposes `api_ready` and `tts_model_loaded` separately.
 
 Formula wording is guided by `config/math_glossary.json`. Each symbol can define a direct reading, read-aloud defaults and contextual readings, for example right arrow can mean `maps to`, `approaches`, `implies`, `gives`, or simply `right arrow`. Local rules choose common cases first. For 4B models, the formula read-aloud path deliberately prefers these literal rules and omits formula context where possible; the same glossary is included in Ollama prompts only for harder formulas.
 
-### 4. Install the Browser Script
+### 3. Install the Browser Script
 
 1. Install [Tampermonkey](https://chrome.google.com/webstore/detail/tampermonkey/dhdgffkkebhmkfjojejmpbldmpobfkfo) in Chrome
 2. Install the published script from Greasy Fork, or open the [GitHub raw userscript](https://raw.githubusercontent.com/Yan-ShiBo/LocalReadTranslate/main/tts-userscript.js) for the development version
@@ -173,11 +166,11 @@ Formula wording is guided by `config/math_glossary.json`. Each symbol can define
 
 Editing the repository file does not update a copy already installed in Tampermonkey. See [Tampermonkey development and publishing](#tampermonkey-development-and-publishing) for the local test and release flow.
 
-### 5. Use it!
+### 4. Use it!
 
 1. Open any webpage
 2. **Select text** → floating `Read`, `Translate`, and `Copy` buttons appear
-3. Click `Read` for local English TTS with background formula verbalization, `Translate` with the selected local or remote Ollama model, or `Copy` for LaTeX: a single formula without prose is ready to paste into a Word/WPS equation editor; prose or multiple formulas retain `$...$` / `$$...$$` wrappers
+3. Click `Read` for local bilingual Qwen3-TTS speech (works without Ollama for prose, with background formula verbalization or local rule fallback), `Translate` with the selected local or remote Ollama model, or `Copy` for LaTeX: a single formula without prose is ready to paste into a Word/WPS equation editor; prose or multiple formulas retain `$...$` / `$$...$$` wrappers
 4. Open the gear panel to choose the route first and then the model:
    - while the mediator is online, **Local Ollama** and **Project Server** remain visible as separate source rows, even when one of them is offline;
    - select **Local Ollama** to see only discovered local generation models; if it is offline, the row shows **Start**, which opens the fixed `localreadtranslate://ollama` action and waits for local Ollama;
@@ -266,7 +259,7 @@ Reopen the applications. In Word, choose
 
 The add-in installation keeps only a lightweight loopback loader available
 after Windows login. It serves the Word/WPS package and task pane on
-`127.0.0.1:5443`, but it does **not** start FastAPI, Kokoro, Ollama, the remote
+`127.0.0.1:5443`, but it does **not** start FastAPI, Qwen3-TTS, Ollama, the remote
 tunnel, or the tray application. If the full local service is offline, the
 task pane shows **启动本地服务**; that explicit click launches the normal
 Local Read & Translate program and waits for the real service state to become
@@ -286,13 +279,12 @@ The shared task pane follows the userscript's layout and state rules:
   hides replacement.
 - **Advanced** contains the target language and only the model residency
   actions that are currently applicable.
-- **Read aloud** uses the API voice catalog and plays local WAV audio. Plain
-  English can be read without Ollama. English with formulas follows the
-  userscript's progressive queue: prose starts first while `/formula/verbalize`
-  prepares formula speech in the background, then each formula is read in its
-  original position. CJK/formula selections use `/read/prepare`; document/PDF
-  formulas are first normalized through the same LaTeX path used by
-  translation.
+- **Read aloud** uses the dynamic API voice catalog (`GET /voices`) and plays
+  local WAV audio. Plain Chinese, English, and mixed prose can be read without
+  Ollama. English/bilingual prose with formulas follows the progressive queue
+  when Ollama is reachable and falls back cleanly to local formula rules when
+  Ollama is offline; document/PDF formulas are first normalized through the
+  same LaTeX path used by translation.
 - **Formula & LaTeX** converts mixed prose plus `$...$` / `$$...$$` into
   editable native equations in Word and WPS Writer, and copies selected native
   equations as bare LaTeX when there is only one formula, or canonical
@@ -410,7 +402,7 @@ checking state.
 
 For a local pre-push check, open the installed script in Tampermonkey's editor, replace its contents with the complete local `tts-userscript.js`, and save. A repository edit alone cannot change Tampermonkey storage.
 
-The current repository metadata version is `1.15.13` (FastAPI remains `1.7.21`). This version flattens only final single-formula clipboard output to one physical line, with comment-aware handling that preserves commands and matrix row separators. Source/canonical text and mixed paragraphs retain their line structure. It retains `1.15.12`'s raw-TeX and font-argument repairs, `1.15.11`'s clipboard isolation, `1.15.10`'s wrapper-boundary fixes, matrix compatibility, single-atom `\bar` normalization, and ChatGPT source preservation. The formula selection tests use jsdom only as a development dependency; the installed userscript has no new runtime dependency.
+The current repository metadata version is `1.16.0` (FastAPI `1.8.0`). This version upgrades local speech synthesis to `Qwen3-TTS-12Hz-1.7B-CustomVoice` with `faster-qwen3-tts` CUDA Graph acceleration (`~3.3x–3.6x` realtime on RTX 4070 Ti SUPER) and non-stalling intra-sentence streaming, adds dynamic `GET /voices` discovery in `tts-userscript.js` (with server-side compatibility aliases for legacy Kokoro voice IDs), supports reading bilingual Chinese/English prose without Ollama, updates default Ollama fallback models to `qwen3.5:9b`, and decouples remote SSH startup from local service launches. It preserves `1.15.13`'s single-line formula clipboard output and all earlier formula/clipboard fixes. The formula selection tests use jsdom only as a development dependency; the installed userscript has no new runtime dependency.
 
 The current root cause and validation record is [iteration 20](docs/iteration-20-2026-10-18-single-line-formula-copy.md). Earlier records remain in [iteration 19](docs/iteration-19-2026-10-18-tex-source-preservation.md), [iteration 18](docs/iteration-18-2026-10-18-clipboard-event-isolation.md), [iteration 17](docs/iteration-17-2026-10-18-formula-wrapper-boundaries.md), [iteration 16](docs/iteration-16-2026-10-15-equation-editor-copy.md), [iteration 15](docs/iteration-15-2026-08-28-wps-bar-compatibility.md), and [iteration 14](docs/iteration-14-2026-08-27-chatgpt-formula-copy.md).
 
@@ -440,7 +432,7 @@ browser script and built-in test page are generated from this catalog.
 
 | File | Description |
 |------|-------------|
-| `server.py` | FastAPI server with Kokoro TTS inference |
+| `server.py` | FastAPI server with Qwen3-TTS (`faster-qwen3-tts` CUDA Graph) inference and Ollama mediation |
 | `document_formula.py` | Canonical LaTeX parser plus validated Pandoc DOCX/OMML conversion |
 | `addons/` | Installable Word/WPS manifests, ribbon, shared document-assistant task pane, controller and host adapters |
 | `addon_host.py` | Strict `127.0.0.1:5443` add-in asset host, same-origin API proxy, and fixed-action tray relay |
@@ -466,7 +458,7 @@ browser script and built-in test page are generated from this catalog.
 | `install-document-addins.bat` | Current-user Word/WPS add-in installer |
 | `uninstall-document-addins.bat` | Exact Word/WPS add-in uninstaller |
 | `requirements.txt` | Python dependencies |
-| `requirements-test.txt` | Lightweight CI/test dependencies (no Torch/Kokoro) |
+| `requirements-test.txt` | Lightweight CI/test dependencies (no Torch/Qwen3-TTS) |
 | `config/tts_catalog.json` | Canonical voices, speeds and defaults |
 | `scripts/sync_catalog.py` | Synchronizes the catalog into the userscript |
 | `tests/fixtures/latex-formula-corpus.md` | 50-formula native conversion and round-trip corpus |
@@ -488,15 +480,15 @@ browser script and built-in test page are generated from this catalog.
 ### `POST /tts`
 
 ```json
-{ "text": "Hello, how are you?", "voice": "af_bella", "speed": 0.8 }
+{ "text": "Hello, how are you? 你好！", "voice": "Vivian", "speed": 1.0 }
 ```
 
-Returns `audio/wav` by default. Use `Accept: audio/ogg` or `?format=ogg` for OGG/Opus.
+Returns `audio/wav` by default (legacy Kokoro voice IDs such as `af_bella` are mapped automatically to Qwen3-TTS speakers). Use `Accept: audio/ogg` or `?format=ogg` for OGG/Opus.
 
 ### `POST /tts/stream`
 
 ```json
-{ "text": "Long text can start playing before generation finishes.", "voice": "af_bella", "speed": 0.8 }
+{ "text": "Long text can start playing before generation finishes.", "voice": "Vivian", "speed": 1.0 }
 ```
 
 Returns `audio/webm; codecs="opus"` as a continuous stream for MediaSource playback.
@@ -508,7 +500,7 @@ Returns `audio/webm; codecs="opus"` as a continuous stream for MediaSource playb
   "text": "Hello, how are you?",
   "context": "Optional nearby text used only for disambiguation",
   "target_language": "Simplified Chinese",
-  "model": "translategemma:4b"
+  "model": "qwen3.5:9b"
 }
 ```
 
@@ -519,11 +511,11 @@ Returns JSON with `translated_text`, `model`, `target_language` and `elapsed`.
 ```json
 {
   "text": "中文说明 with $x^2$ and English prose.",
-  "model": "translategemma:4b"
+  "model": "qwen3.5:9b"
 }
 ```
 
-Returns `prepared_text`: plain English read-aloud text for Kokoro. English prose is kept, Chinese prose is translated to English, and formulas are converted to concise spoken English descriptions. If this endpoint is unavailable, the userscript falls back to `/translate` with `target_language: "English"` before using the local cleanup fallback.
+Returns `prepared_text`: clean bilingual Chinese/English read-aloud text with formulas converted to concise spoken descriptions (preserving Chinese and English prose without unnecessary translation, and falling back to local formula rules when Ollama is unreachable).
 
 ### `POST /formula/verbalize`
 
@@ -531,12 +523,12 @@ Returns `prepared_text`: plain English read-aloud text for Kokoro. English prose
 {
   "formulas": ["\\begin{matrix}a&b\\\\c&d\\end{matrix}"],
   "context": "Optional nearby text",
-  "model": "translategemma:4b"
+  "model": "qwen3.5:9b"
 }
 ```
 
-Fallback endpoint returning concise spoken English descriptions for formulas that cannot be handled by local rules. The server passes the configurable math glossary to Ollama so symbols such as arrows, hats and subscripts can be interpreted from nearby context.
-`model` is optional; if omitted, the server uses `OLLAMA_FORMULA_MODEL` (`translategemma:4b` by default).
+Fallback endpoint returning concise spoken descriptions for formulas that cannot be handled by local rules. The server passes the configurable math glossary to Ollama so symbols such as arrows, hats and subscripts can be interpreted from nearby context.
+`model` is optional; if omitted, the server uses `OLLAMA_FORMULA_MODEL` (`qwen3.5:9b` by default).
 
 ### `GET /document/latex/health`
 
@@ -585,7 +577,7 @@ with no LaTeX formula, and returns only canonical text plus formula counts.
 `html` is reserved for optional font-run metadata; the current WPS PDF adapter
 uses the direct selection text and does not read the Windows clipboard.
 
-### `GET /translate/health?model=translategemma:4b`
+### `GET /translate/health?model=qwen3.5:9b`
 
 Checks translation sources without starting a translation. A plain model name selects local Ollama; `remote:<source-id>:<model>` selects a tray-configured remote source. Compatibility fields still describe the selected model, while `sources[]` independently reports each configured source's safe ID/name/kind, reachability and models with `running`, `pinned` and `usable_for_translation`. It never exposes remote URLs, hosts, ports or credentials. `available_model_options` is the flattened selector list and excludes non-generation models.
 
@@ -623,11 +615,17 @@ Select **Project Server** in the Translation panel. If it is disconnected, click
 
 ### A local model does not appear
 
-Select **Local Ollama** in the Translation panel. If it is offline, click **Start**; the tray starts the installed `ollama serve` process and the page waits for discovery. Pull a generation model if the connected row is still empty. The panel never invents defaults or mixes server models into the local selector. Once discovered, use **Advanced → Load & keep** if residency is useful. Kokoro is independent and loads only on the first **Read** request.
+Select **Local Ollama** in the Translation panel. If it is offline, click **Start**; the tray starts the installed `ollama serve` process and the page waits for discovery. Pull a generation model if the connected row is still empty. The panel never invents defaults or mixes server models into the local selector. Once discovered, use **Advanced → Load & keep** if residency is useful. Qwen3-TTS is independent and loads only on the first **Read** request.
 
 ## ✅ Tests
 
-The `1.15.13` full regression passed `290` JavaScript tests (`103`
+The `1.16.0` / FastAPI `1.8.0` regression passed `298` JavaScript tests and `311`
+Python tests plus `33` subtests (with one existing Starlette/httpx deprecation
+warning), plus live GPU verification of `Qwen3-TTS-12Hz-1.7B-CustomVoice` via
+`faster-qwen3-tts` (`3.31x–3.61x` realtime, `1.52s` streaming TTFB) and
+end-to-end `qwen3.5:9b` translation.
+
+Earlier `1.15.13` full regression passed `290` JavaScript tests (`103`
 selection/DOM) and `306` Python tests plus `30` subtests, with one existing
 Starlette/httpx deprecation warning. Real Chrome readbacks from both native
 and fallback writers strictly match the single-line sample, without newline
@@ -677,7 +675,7 @@ current extraction code and the sanitized ChatGPT DOM fixture. The page also
 links to the local userscript for a manually confirmed Tampermonkey update;
 it does not publish or push the script.
 
-The default suite uses a fake pipeline and does not load Kokoro or CUDA.
+The default suite uses a fake pipeline and does not load Qwen3-TTS or CUDA.
 Iteration 10 completed with `264` Python tests plus `17` Python subtests and
 `77/77` Node tests (27 document add-in, 50 userscript). A live WPS PDF
 prose-plus-display-formula selection also preserved `$...$` in the Chinese

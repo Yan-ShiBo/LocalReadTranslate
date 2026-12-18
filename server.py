@@ -1,8 +1,8 @@
 """
-server.py — Kokoro TTS 本地 API 服务器
+server.py — Qwen3-TTS 本地听译 API 服务器
 
-启动后在 127.0.0.1:5000 暴露 TTS 接口，
-接收英文文本，返回高质量 WAV 音频流。
+启动后在 127.0.0.1:5000 暴露中英混读 TTS（Qwen3-TTS + faster-qwen3-tts CUDA Graph）与翻译接口，
+支持流式 WebM/Opus、OGG/Opus 与 WAV 音频输出。
 
 用法：
     python server.py
@@ -96,6 +96,13 @@ QWEN_TTS_LOCAL_MODEL_DIR = (
     Path(__file__).resolve().parent / "models" / "Qwen3-TTS-12Hz-1.7B-CustomVoice"
 )
 QWEN_TTS_MODEL_PATH = os.environ.get("QWEN_TTS_MODEL_PATH", "").strip()
+QWEN_TTS_USE_FASTER = os.environ.get("QWEN_TTS_USE_FASTER", "1").strip().lower() not in {
+    "0",
+    "false",
+    "no",
+    "off",
+}
+QWEN_TTS_STREAM_CHUNK_SIZE = max(2, int(os.environ.get("QWEN_TTS_STREAM_CHUNK_SIZE", "8")))
 SUPPORTED_AUDIO_FORMATS = {"wav", "ogg"}
 STREAM_CHUNK_BYTES = 16384
 OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
@@ -499,9 +506,31 @@ def _resample_audio_linear(
 class Qwen3TTSPipeline:
     """Adapter exposing Qwen3-TTS CustomVoice through the streaming pipeline interface."""
 
-    def __init__(self, model, sample_rate: int = SAMPLE_RATE):
+    def __init__(
+        self,
+        model,
+        sample_rate: int = SAMPLE_RATE,
+        stream_chunk_size: int = QWEN_TTS_STREAM_CHUNK_SIZE,
+    ):
         self.model = model
         self.sample_rate = sample_rate
+        self.stream_chunk_size = max(2, int(stream_chunk_size))
+
+    def _prepare_segment(
+        self,
+        raw_audio,
+        sr: int,
+        speed: float,
+        apply_speed: bool = True,
+    ) -> np.ndarray:
+        segment = np.asarray(raw_audio, dtype=np.float32).reshape(-1)
+        if segment.size == 0:
+            return segment
+        if int(sr) != self.sample_rate:
+            segment = _resample_audio_linear(segment, int(sr), self.sample_rate)
+        if apply_speed and abs(float(speed) - 1.0) >= 1e-3:
+            segment = time_stretch_pcm(segment, self.sample_rate, float(speed))
+        return segment
 
     def __call__(self, text: str, voice: str = DEFAULT_VOICE, speed: float = DEFAULT_SPEED):
         chunks = _split_tts_chunks(text)
@@ -513,14 +542,50 @@ class Qwen3TTSPipeline:
             )
             if not wavs:
                 continue
-            segment = np.asarray(wavs[0], dtype=np.float32).reshape(-1)
+            segment = self._prepare_segment(wavs[0], int(sr), speed, apply_speed=True)
             if segment.size == 0:
                 continue
-            if int(sr) != self.sample_rate:
-                segment = _resample_audio_linear(segment, int(sr), self.sample_rate)
-            if abs(float(speed) - 1.0) >= 1e-3:
-                segment = time_stretch_pcm(segment, self.sample_rate, float(speed))
             yield chunk, None, segment
+
+    def stream_segments(
+        self,
+        text: str,
+        voice: str = DEFAULT_VOICE,
+        speed: float = DEFAULT_SPEED,
+    ):
+        chunks = _split_tts_chunks(text)
+        stream_fn = getattr(self.model, "generate_custom_voice_streaming", None)
+        use_streaming = callable(stream_fn) and abs(float(speed) - 1.0) < 1e-3
+        for chunk_index, chunk in enumerate(chunks):
+            if use_streaming:
+                emitted_any = False
+                for pcm, sr, _ in stream_fn(
+                    text=chunk,
+                    language="Auto",
+                    speaker=voice,
+                    chunk_size=self.stream_chunk_size,
+                ):
+                    segment = self._prepare_segment(
+                        pcm, int(sr), speed, apply_speed=False
+                    )
+                    if segment.size == 0:
+                        continue
+                    is_boundary = chunk_index > 0 and not emitted_any
+                    emitted_any = True
+                    yield chunk, is_boundary, segment
+                continue
+
+            wavs, sr = self.model.generate_custom_voice(
+                text=chunk,
+                language="Auto",
+                speaker=voice,
+            )
+            if not wavs:
+                continue
+            segment = self._prepare_segment(wavs[0], int(sr), speed, apply_speed=True)
+            if segment.size == 0:
+                continue
+            yield chunk, chunk_index > 0, segment
 
 
 def resolve_device(device_cfg: str) -> str:
@@ -534,6 +599,46 @@ def _tts_model_is_loaded() -> bool:
     return pipeline is not None
 
 
+def _compat_default_rope_parameters(config, device=None, seq_len=None, layer_type=None):
+    """Compat default RoPE initializer when transformers 5.x stores rope_theta in rope_parameters."""
+    del seq_len
+    base = getattr(config, "rope_theta", None)
+    partial_rotary_factor = getattr(config, "partial_rotary_factor", 1.0)
+    if base is None:
+        rope_params = getattr(config, "rope_parameters", None)
+        if isinstance(rope_params, dict):
+            if layer_type is not None and isinstance(rope_params.get(layer_type), dict):
+                rope_params = rope_params[layer_type]
+            base = rope_params.get("rope_theta")
+            if "partial_rotary_factor" in rope_params:
+                partial_rotary_factor = rope_params["partial_rotary_factor"]
+    if base is None:
+        base = 10000.0
+    head_dim = getattr(config, "head_dim", None) or (
+        config.hidden_size // config.num_attention_heads
+    )
+    dim = int(head_dim * partial_rotary_factor)
+    inv_freq = 1.0 / (
+        base
+        ** (
+            torch.arange(0, dim, 2, dtype=torch.int64).to(
+                device=device, dtype=torch.float
+            )
+            / dim
+        )
+    )
+    return inv_freq, 1.0
+
+
+def _register_transformers_rope_compat() -> None:
+    try:
+        from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
+
+        ROPE_INIT_FUNCTIONS.setdefault("default", _compat_default_rope_parameters)
+    except Exception:
+        pass
+
+
 def _load_tts_model() -> None:
     """Load and warm the local Qwen3-TTS pipeline without publishing partial state."""
     global pipeline, actual_device
@@ -541,6 +646,7 @@ def _load_tts_model() -> None:
     if torch is None:
         raise RuntimeError("PyTorch is required to start the TTS model")
 
+    _register_transformers_rope_compat()
     selected_device = resolve_device(DEVICE)
     model_source = _resolve_tts_model_source()
 
@@ -559,31 +665,62 @@ def _load_tts_model() -> None:
 
     t0 = time.time()
     try:
-        from qwen_tts import Qwen3TTSModel
-
+        loaded_model = None
+        backend_label = "qwen-tts (standard)"
         if selected_device == "cuda":
             bf16_supported = getattr(torch.cuda, "is_bf16_supported", lambda: False)()
-            load_kwargs = {
-                "device_map": "cuda:0",
-                "dtype": torch.bfloat16 if bf16_supported else torch.float16,
-                "attn_implementation": "sdpa",
-            }
-        else:
-            load_kwargs = {
-                "device_map": "cpu",
-                "dtype": torch.float32,
-            }
+            cuda_dtype = torch.bfloat16 if bf16_supported else torch.float16
+            if QWEN_TTS_USE_FASTER:
+                try:
+                    from faster_qwen3_tts import FasterQwen3TTS
 
-        loaded_model = Qwen3TTSModel.from_pretrained(model_source, **load_kwargs)
+                    loaded_model = FasterQwen3TTS.from_pretrained(
+                        model_source,
+                        device="cuda:0",
+                        dtype=cuda_dtype,
+                        attn_implementation="sdpa",
+                    )
+                    backend_label = "faster-qwen3-tts (CUDA Graph)"
+                except Exception as faster_error:
+                    print(f"[WARN] faster-qwen3-tts unavailable ({faster_error}); falling back to standard qwen_tts")
+
+            if loaded_model is None:
+                from qwen_tts import Qwen3TTSModel
+
+                loaded_model = Qwen3TTSModel.from_pretrained(
+                    model_source,
+                    device_map="cuda:0",
+                    dtype=cuda_dtype,
+                    attn_implementation="sdpa",
+                )
+        else:
+            from qwen_tts import Qwen3TTSModel
+
+            loaded_model = Qwen3TTSModel.from_pretrained(
+                model_source,
+                device_map="cpu",
+                dtype=torch.float32,
+            )
+
+        print(f"[TTS BACKEND] {backend_label}")
         loaded_pipeline = Qwen3TTSPipeline(loaded_model, sample_rate=SAMPLE_RATE)
 
         if WARMUP_ENABLED:
             print("[WARMUP] Running initial inference...")
             warmup_started = time.time()
             _run_pipeline_inference(loaded_pipeline, "你好，Hello。", VOICE, DEFAULT_SPEED)
+            stream_warmup = getattr(loaded_model, "generate_custom_voice_streaming", None)
+            if callable(stream_warmup):
+                for _ in stream_warmup(
+                    text="你好。",
+                    language="Auto",
+                    speaker=VOICE,
+                    chunk_size=QWEN_TTS_STREAM_CHUNK_SIZE,
+                ):
+                    pass
             print(f"[WARMUP] Done in {time.time() - warmup_started:.2f}s")
     except ImportError:
-        print("[ERROR] Cannot import qwen_tts. Please install: pip install qwen-tts==0.1.1")
+        print("[ERROR] Cannot import faster_qwen3_tts / qwen_tts. Please run setup.bat")
         raise
     except Exception as error:
         print(f"[ERROR] Model loading failed: {error}")
@@ -2945,18 +3082,27 @@ class TTSStreamSession:
         ):
             self.producer_thread.join(timeout=5)
 
+    def _iter_pipeline_segments(self):
+        stream_segments = getattr(self.pipeline, "stream_segments", None)
+        if callable(stream_segments):
+            for chunk_text, is_boundary, audio in stream_segments(
+                self.text, voice=self.voice, speed=self.speed
+            ):
+                yield chunk_text, bool(is_boundary), audio
+            return
+        is_after_first = False
+        for chunk_text, _, audio in self.pipeline(
+            self.text, voice=self.voice, speed=self.speed
+        ):
+            yield chunk_text, is_after_first, audio
+            is_after_first = True
+
     def _produce(self) -> None:
         try:
-            previous = None
             wrote_segment = False
             first_segment = True
             silence = self._silence()
-            needs_lookahead = self.fade_ms > 0 or (
-                silence is not None and silence.size > 0
-            )
-            for _, _, audio in self.pipeline(
-                self.text, voice=self.voice, speed=self.speed
-            ):
+            for _, is_boundary, audio in self._iter_pipeline_segments():
                 if self.cancel_event.is_set():
                     break
                 if audio is None:
@@ -2966,24 +3112,11 @@ class TTSStreamSession:
                 if segment.size == 0:
                     continue
 
-                if needs_lookahead:
-                    if previous is None:
-                        previous = segment
-                        continue
-                    self._write_segment(previous, first_segment, False)
-                    wrote_segment = True
-                    first_segment = False
+                if not first_segment and is_boundary:
                     self._write_silence(silence)
-                    previous = segment
-                else:
-                    self._write_segment(segment, first_segment, False)
-                    wrote_segment = True
-                    first_segment = False
-                    self._write_silence(silence)
-
-            if previous is not None and not self.cancel_event.is_set():
-                self._write_segment(previous, first_segment, True)
+                self._write_segment(segment, first_segment, False)
                 wrote_segment = True
+                first_segment = False
 
             if not wrote_segment and not self.cancel_event.is_set():
                 raise RuntimeError("模型未生成任何音频")
