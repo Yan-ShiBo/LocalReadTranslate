@@ -307,7 +307,6 @@
   function needsReadPreparation(value) {
     const text = String(value || "");
     return (
-      /[\u3400-\u9fff\uf900-\ufaff]/.test(text) ||
       summarizeLatexSelection(text).total > 0 ||
       /\[\[MATH(?:_BLOCK)?:[\s\S]*?\]\]/.test(text)
     );
@@ -837,13 +836,23 @@
       updateButtons();
     }
 
-    async function prepareSelectionForAssistant(selectedText) {
+    async function prepareSelectionForAssistant(selectedText, options = {}) {
+      const {
+        allowLlmRecognition = true,
+        fallbackOnLlmError = false,
+      } = options || {};
       const source = String(selectedText || "").trim();
       const normalized = readingCore.normalizeCopyTextWithLatex(source);
       const alreadyLatex = readingCore
         .splitLatexSegments(normalized)
         .some((segment) => segment.type === "latex");
       if (alreadyLatex || !readingCore.looksFormulaBearingSelection(source)) {
+        return normalized;
+      }
+      if (
+        state.capabilities.formulaRecognition &&
+        (!allowLlmRecognition || !state.selectedModel)
+      ) {
         return normalized;
       }
       if (
@@ -864,6 +873,9 @@
         );
       } catch (error) {
         if (Number(error && error.status || 0) === 422) {
+          return normalized;
+        }
+        if (fallbackOnLlmError && state.capabilities.formulaRecognition) {
           return normalized;
         }
         throw error;
@@ -1316,13 +1328,17 @@
     }
 
     async function playProgressiveReadPlan(sourceText, plan, generation) {
+      const hasLlmModel = Boolean(state.selectedModel);
       const localVerbalizations = plan.formulas.map((formula) =>
         readingCore.fallbackFormulaSpeech(formula)
       );
       const useLocalFormulaRules =
-        readingCore.isSmallOllamaModel(state.selectedModel) &&
-        localVerbalizations.every(
-          (value) => value && value !== "formula omitted"
+        !hasLlmModel ||
+        (
+          readingCore.isSmallOllamaModel(state.selectedModel) &&
+          localVerbalizations.every(
+            (value) => value && value !== "formula omitted"
+          )
         );
       let verbalizationsPromise;
       if (useLocalFormulaRules) {
@@ -1358,7 +1374,11 @@
           setOperation(
             "working",
             "正在准备公式朗读",
-            "正文可先播放；当前公式读法正在后台生成。"
+            useLocalFormulaRules
+              ? (!hasLlmModel
+                ? "未启用文本模型，公式将按本地规则朗读或省略。"
+                : "正文与公式按本地规则顺序播放。")
+              : "正文可先播放；当前公式读法正在后台生成。"
           );
           const verbalizations = await verbalizationsPromise;
           if (generation !== state.readGeneration) break;
@@ -1376,7 +1396,11 @@
           "正在朗读",
           segment.type === "formula"
             ? "正在按网页端规则朗读公式。"
-            : "公式读法正在后台准备，正文按原顺序播放。"
+            : (useLocalFormulaRules
+              ? (!hasLlmModel
+                ? "未启用文本模型，正文与公式按本地规则顺序播放。"
+                : "正文与公式按本地规则顺序播放。")
+              : "公式读法正在后台准备，正文按原顺序播放。")
         );
         const audioBlob = await state.client.synthesizeSpeech({
           text: speechText,
@@ -1435,7 +1459,9 @@
           !readingCore
             .splitLatexSegments(normalizedSelection)
             .some((segment) => segment.type === "latex");
-        if (needsFormulaRecovery) {
+        const canAttemptFormulaRecovery =
+          !state.capabilities.formulaRecognition || Boolean(state.selectedModel);
+        if (needsFormulaRecovery && canAttemptFormulaRecovery) {
           setOperation(
             "working",
             state.capabilities.formulaRecognition
@@ -1446,7 +1472,10 @@
               : "把原生文档公式统一为 LaTeX…"
           );
         }
-        const selected = await prepareSelectionForAssistant(rawSelection);
+        const selected = await prepareSelectionForAssistant(rawSelection, {
+          allowLlmRecognition: kind !== "read" || Boolean(state.selectedModel),
+          fallbackOnLlmError: kind === "read",
+        });
 
         if (kind === "translate") {
           setOperation(
@@ -1482,14 +1511,6 @@
             progressivePlan
           )
         ) {
-          if (!state.selectedModel) {
-            const action = state.assistantView && state.assistantView.action;
-            throw new Error(
-              action
-                ? `公式朗读需要文本模型；请先${action.label}。`
-                : "公式朗读需要一个已发现的文本生成模型。"
-            );
-          }
           const generation = state.readGeneration + 1;
           state.readGeneration = generation;
           return await playProgressiveReadPlan(
@@ -1500,22 +1521,31 @@
         }
 
         setOperation("working", "正在准备朗读", "清理正文与公式后生成语音…");
-        let readableText = selected.replace(/\s+/g, " ").trim();
-        if (state.selectedModel) {
-          const prepared = await state.client.prepareRead({
-            text: selected,
-            model: state.selectedModel,
-          });
-          readableText = String(
-            prepared && prepared.prepared_text || ""
-          ).trim();
-        } else if (needsReadPreparation(selected)) {
-          const action = state.assistantView && state.assistantView.action;
-          throw new Error(
-            action
-              ? `中文或公式朗读需要文本模型；请先${action.label}。`
-              : "中文或公式朗读需要一个已发现的文本生成模型。"
-          );
+        const requiresPrep = needsReadPreparation(selected);
+        const localFallback = readingCore.prepareLocalReadPlan(selected);
+        let readableText = localFallback.text || selected.replace(/\s+/g, " ").trim();
+        if (requiresPrep) {
+          if (state.selectedModel) {
+            try {
+              const prepared = await state.client.prepareRead({
+                text: selected,
+                model: state.selectedModel,
+              });
+              readableText = String(
+                prepared && prepared.prepared_text || ""
+              ).trim();
+            } catch (prepError) {
+              if (!localFallback.empty) {
+                readableText = localFallback.text;
+              } else {
+                throw prepError;
+              }
+            }
+          } else if (!localFallback.empty) {
+            readableText = localFallback.text;
+          } else {
+            throw new Error("没有可朗读的正文。");
+          }
         }
         if (!readableText) throw new Error("没有可朗读的正文。");
         if (!createObjectUrl) {

@@ -694,9 +694,6 @@
       if (/^\s*>/.test(line) || (line.match(/\|/g) || []).length >= 2) {
         continue;
       }
-      if (cjkRatio(line) >= 0.25) {
-        continue;
-      }
       if (looksLikeMathLine(line)) {
         const spoken = verbalizeSimpleFormula(line);
         line =
@@ -705,10 +702,9 @@
             : spoken;
       }
       line = line
-        .replace(/[\u3400-\u9FFF\uF900-\uFAFF]+/g, " ")
         .replace(/[•◆◇■□●○★☆※→←↑↓↔↗↘↙↖]+/g, " ")
         .replace(/[^\S\r\n]+/g, " ")
-        .replace(/\s+([.,;:!?])/g, "$1")
+        .replace(/\s+([.,;:!?，。；：！？])/g, "$1")
         .trim();
       if (line) kept.push(line);
     }
@@ -723,16 +719,16 @@
   function splitSpeechTextChunks(text, maxChars = 260) {
     const value = String(text || "").replace(/\s+/g, " ").trim();
     if (!value) return [];
-    const sentences = value.match(/[^.!?]+[.!?]*/g) || [value];
+    const sentences = value.match(/[^.!?。！？]+[.!?。！？]*/g) || [value];
     const chunks = [];
     let current = "";
 
     function pushCurrent() {
       const cleaned = current
-        .replace(/^[\s,;:]+/g, "")
-        .replace(/\s+([.,;:!?])/g, "$1")
+        .replace(/^[\s,;:，；：]+/g, "")
+        .replace(/\s+([.,;:!?，。；：！？])/g, "$1")
         .trim();
-      if (cleaned && !/[A-Za-z0-9]/.test(cleaned)) {
+      if (cleaned && !/[A-Za-z0-9\u3400-\u9FFF\uF900-\uFAFF]/.test(cleaned)) {
         current = "";
         return;
       }
@@ -866,6 +862,27 @@
     };
   }
 
+  function needsLlmReadPreparation(text) {
+    const value = String(text || "");
+    if (!value.trim()) return false;
+    return prepareProgressiveReadPlan(value).formulas.length > 0;
+  }
+
+  function prepareLocalReadPlan(text) {
+    const plan = prepareTextForReadPlan(text);
+    const readableText = applyFormulaVerbalizations(
+      plan.text,
+      plan.formulas.map((formula) => fallbackFormulaSpeech(formula))
+    );
+    return {
+      ...plan,
+      text: readableText,
+      formulas: [],
+      empty: readableText.length === 0,
+      usedLocalFormulaFallback: plan.formulas.length > 0,
+    };
+  }
+
   function fallbackFormulaSpeech(formula) {
     const spoken = verbalizeSimpleFormula(formula);
     return spoken && spoken !== "formula omitted"
@@ -951,9 +968,11 @@
     fallbackFormulaSpeech,
     isSmallOllamaModel,
     looksFormulaBearingSelection,
+    needsLlmReadPreparation,
     normalizeCopyTextWithLatex,
     normalizeDisplayMathWrappers,
     normalizeFormulaSpeech,
+    prepareLocalReadPlan,
     prepareProgressiveReadPlan,
     prepareLatexForClipboard,
     prepareTextForRead,

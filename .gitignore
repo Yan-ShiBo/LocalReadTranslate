@@ -12,6 +12,9 @@ node_modules/
 # User settings (generated at runtime)
 tray_settings.json
 
+# Local TTS model weights
+models/
+
 # IDE
 .vscode/
 .idea/

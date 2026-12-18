@@ -269,10 +269,10 @@ test("audio buffer normalization accepts array buffers, typed arrays, and blobs"
 });
 
 
-test("read preparation removes Chinese, URLs, code blocks, and table fragments", () => {
+test("read preparation preserves Chinese and removes URLs, code blocks, and table fragments", () => {
   const { prepareTextForRead } = require("../tts-userscript.js");
   const prepared = prepareTextForRead(`
-中文段落应该被清洗掉。
+中文段落应该被保留。
 English text should remain. Visit https://example.com for details [12].
 \`\`\`
 const noisy = true;
@@ -280,8 +280,8 @@ const noisy = true;
 | a | b |
 `);
 
-  assert.equal(prepared.text, "English text should remain. Visit for details.");
-  assert.equal(prepared.removedChinese, true);
+  assert.equal(prepared.text, "中文段落应该被保留。\nEnglish text should remain. Visit for details.");
+  assert.equal(prepared.removedChinese, false);
   assert.equal(prepared.empty, false);
 });
 
@@ -1677,4 +1677,160 @@ test("stale model lifecycle responses cannot overwrite a newer selection", () =>
     modelChangeBody,
     /resetTranslationTestResult\(\);[\s\S]*?renderTranslationSettingsState\(\);[\s\S]*?checkTranslationStatus/
   );
+});
+
+test("userscript core detects when LLM read preparation is needed and builds local formula fallbacks", () => {
+  const {
+    fallbackFormulaSpeech,
+    needsLlmReadPreparation,
+    prepareLocalReadPlan,
+  } = require("../tts-userscript.js");
+
+  assert.equal(needsLlmReadPreparation("This is a real-time, non-linear method."), false);
+  assert.equal(needsLlmReadPreparation("需要朗读的中文。"), false);
+  assert.equal(needsLlmReadPreparation("Energy is $E = mc^2$."), true);
+
+  assert.equal(fallbackFormulaSpeech("$x^2$"), "x squared");
+  assert.equal(fallbackFormulaSpeech("\\begin{matrix}a&b\\\\c&d\\end{matrix}"), "formula omitted");
+
+  const localPlain = prepareLocalReadPlan("This is a real-time, non-linear method.");
+  assert.equal(localPlain.text, "This is a real-time, non-linear method.");
+  assert.equal(localPlain.empty, false);
+  assert.equal(localPlain.usedLocalFormulaFallback, false);
+
+  const localFormula = prepareLocalReadPlan("Compute $x^2$ and $\\begin{matrix}a&b\\\\c&d\\end{matrix}$.");
+  assert.equal(localFormula.text, "Compute formula: x squared and formula omitted.");
+  assert.equal(localFormula.empty, false);
+  assert.equal(localFormula.usedLocalFormulaFallback, true);
+  assert.deepEqual(localFormula.formulas, []);
+
+  const localChinese = prepareLocalReadPlan("纯中文句子。");
+  assert.equal(localChinese.text, "纯中文句子。");
+  assert.equal(localChinese.empty, false);
+});
+
+test("userscript read-aloud bypasses Ollama for plain English and falls back locally when offline", () => {
+  const source = fs.readFileSync(
+    path.join(__dirname, "..", "tts-userscript.js"),
+    "utf8"
+  );
+  const prepareBody = source.match(
+    /async function prepareReadableTextForSpeak[\s\S]*?(?=\n  function removeTranslationCard)/
+  )?.[0] || "";
+  const resolveBody = source.match(
+    /async function resolveFormulaReadPlan[\s\S]*?(?=\n  async function prepareReadableTextForSpeak)/
+  )?.[0] || "";
+  const progressiveBody = source.match(
+    /async function playProgressiveReadPlan[\s\S]*?(?=\n  function waitForSourceOpen)/
+  )?.[0] || "";
+
+  assert.match(prepareBody, /KokoroTTSCore\.prepareLocalReadPlan\(text\)/);
+  assert.match(prepareBody, /!KokoroTTSCore\.needsLlmReadPreparation\(text\) && !localPlan\.empty/);
+  assert.match(prepareBody, /!hasReachableReadLlm\(\) && !localPlan\.empty/);
+  assert.match(prepareBody, /markReadLlmUnavailable\(\);/);
+  assert.doesNotMatch(
+    prepareBody.slice(prepareBody.indexOf("markReadLlmUnavailable()")),
+    /resolveFormulaReadPlan/
+  );
+
+  assert.match(resolveBody, /if \(hasReachableReadLlm\(\)\)/);
+  assert.match(resolveBody, /plan\.formulas\.map\(fallbackFormulaSpeech\)/);
+  assert.match(resolveBody, /markReadLlmUnavailable\(\)/);
+
+  assert.match(progressiveBody, /const llmAvailable = hasReachableReadLlm\(\);/);
+  assert.match(progressiveBody, /!llmAvailable \|\|/);
+  assert.match(progressiveBody, /markReadLlmUnavailable\(\);/);
+});
+
+test("voice catalog normalization parses backend /voices and migrates stale voices", () => {
+  const {
+    normalizeVoiceCatalog,
+    chooseVoiceSelection,
+    chooseSpeedSelection,
+  } = require("../tts-userscript.js");
+
+  const fallback = normalizeVoiceCatalog({
+    default_voice: "Vivian",
+    default_speed: 1.0,
+    speeds: [0.8, 1.0],
+    groups: [
+      {
+        id: "chinese_female",
+        label_en: "Chinese Female",
+        voices: [{ id: "Vivian", label_en: "Bright Young" }],
+      },
+    ],
+  });
+
+  const dynamicCatalog = normalizeVoiceCatalog(
+    {
+      default_voice: "Serena",
+      default_speed: 1.1,
+      speeds: [0.8, 1.0, 1.1],
+      groups: [
+        {
+          id: "chinese_female",
+          label_en: "Chinese Female",
+          voices: [
+            { id: "Vivian", label_en: "Bright Young" },
+            { id: "Serena", label_en: "Warm Gentle" },
+          ],
+        },
+        {
+          id: "english_male",
+          label_en: "English Male",
+          voices: [{ id: "Ryan", label_en: "Dynamic" }],
+        },
+      ],
+    },
+    fallback
+  );
+
+  assert.equal(dynamicCatalog.defaultVoice, "Serena");
+  assert.equal(dynamicCatalog.defaultSpeed, 1.1);
+  assert.deepEqual(dynamicCatalog.groups, [
+    {
+      group: "Chinese Female",
+      voices: [
+        { id: "Vivian", label: "Vivian - Bright Young" },
+        { id: "Serena", label: "Serena - Warm Gentle" },
+      ],
+    },
+    {
+      group: "English Male",
+      voices: [{ id: "Ryan", label: "Ryan - Dynamic" }],
+    },
+  ]);
+  assert.deepEqual(dynamicCatalog.speeds, [
+    { value: 0.8, label: "0.8x" },
+    { value: 1.0, label: "1x" },
+    { value: 1.1, label: "1.1x (default)" },
+  ]);
+
+  assert.equal(chooseVoiceSelection(dynamicCatalog, "Ryan"), "Ryan");
+  assert.equal(chooseVoiceSelection(dynamicCatalog, "af_bella"), "Serena");
+  assert.equal(chooseSpeedSelection(dynamicCatalog, 0.8), 0.8);
+  assert.equal(chooseSpeedSelection(dynamicCatalog, 9.9), 1.1);
+
+  const recovered = normalizeVoiceCatalog({ groups: [] }, fallback);
+  assert.equal(recovered.defaultVoice, "Vivian");
+  assert.equal(recovered.groups[0].voices[0].id, "Vivian");
+});
+
+test("userscript fetches backend /voices dynamically when panel opens or server comes online", () => {
+  const source = fs.readFileSync(
+    path.join(__dirname, "..", "tts-userscript.js"),
+    "utf8"
+  );
+  const serverStatusBody = source.match(
+    /function checkServerStatus[\s\S]*?(?=\n  function refreshVoiceCatalog)/
+  )?.[0] || "";
+  const panelBody = source.match(
+    /function createSettingsPanel[\s\S]*?(?=\n  function setTranslationControlMessage)/
+  )?.[0] || "";
+
+  assert.match(source, /const API_VOICES_URL = API_BASE \+ "\/voices";/);
+  assert.match(source, /function refreshVoiceCatalog\(\)/);
+  assert.match(serverStatusBody, /refreshVoiceCatalog\(\);/);
+  assert.match(panelBody, /refreshVoiceCatalog\(\);/);
 });

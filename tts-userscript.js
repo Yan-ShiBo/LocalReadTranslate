@@ -3,7 +3,7 @@
 // @name:zh-CN   本地划词听译助手
 // @name:en      Local Selection Read & Translate
 // @namespace    https://github.com/Yan-ShiBo/LocalReadTranslate
-// @version      1.15.13
+// @version      1.16.0
 // @description  使用本地中介服务发现真实可用模型，朗读或翻译网页选中文本。
 // @description:zh-CN 使用本地中介服务发现真实可用模型，朗读或翻译网页选中文本。
 // @description:en Read or translate selected text using models discovered through the local mediator.
@@ -1960,9 +1960,6 @@ const KokoroTTSCore = (() => {
       if (/^\s*>/.test(line) || (line.match(/\|/g) || []).length >= 2) {
         continue;
       }
-      if (cjkRatio(line) >= 0.25) {
-        continue;
-      }
       if (looksLikeMathLine(line)) {
         const spoken = verbalizeSimpleFormula(line);
         line = forceFormulaPlaceholders || spoken === "formula omitted"
@@ -1970,10 +1967,9 @@ const KokoroTTSCore = (() => {
           : spoken;
       }
       line = line
-        .replace(/[\u3400-\u9FFF\uF900-\uFAFF]+/g, " ")
         .replace(/[•◆◇■□●○★☆※→←↑↓↔↗↘↙↖]+/g, " ")
         .replace(/[^\S\r\n]+/g, " ")
-        .replace(/\s+([.,;:!?])/g, "$1")
+        .replace(/\s+([.,;:!?，。；：！？])/g, "$1")
         .trim();
       if (line) kept.push(line);
     }
@@ -2010,16 +2006,16 @@ const KokoroTTSCore = (() => {
   function splitSpeechTextChunks(text, maxChars = 260) {
     const value = String(text || "").replace(/\s+/g, " ").trim();
     if (!value) return [];
-    const sentences = value.match(/[^.!?]+[.!?]*/g) || [value];
+    const sentences = value.match(/[^.!?。！？]+[.!?。！？]*/g) || [value];
     const chunks = [];
     let current = "";
 
     function pushCurrent() {
       const cleaned = current
-        .replace(/^[\s,;:]+/g, "")
-        .replace(/\s+([.,;:!?])/g, "$1")
+        .replace(/^[\s,;:，；：]+/g, "")
+        .replace(/\s+([.,;:!?，。；：！？])/g, "$1")
         .trim();
-      if (cleaned && !/[A-Za-z0-9]/.test(cleaned)) {
+      if (cleaned && !/[A-Za-z0-9\u3400-\u9FFF\uF900-\uFAFF]/.test(cleaned)) {
         current = "";
         return;
       }
@@ -2102,6 +2098,34 @@ const KokoroTTSCore = (() => {
       result = result.split(formulaPlaceholder(index)).join(spoken);
     }
     return result.replace(new RegExp(`${FORMULA_PLACEHOLDER_PREFIX}\\d+__`, "g"), "formula omitted").trim();
+  }
+
+  function fallbackFormulaSpeech(formula) {
+    const spoken = verbalizeSimpleFormula(formula);
+    return spoken && spoken !== "formula omitted"
+      ? spoken.replace(/^formula:\s*/i, "").trim()
+      : "formula omitted";
+  }
+
+  function needsLlmReadPreparation(text) {
+    const value = String(text || "");
+    if (!value.trim()) return false;
+    return prepareProgressiveReadPlan(value).formulas.length > 0;
+  }
+
+  function prepareLocalReadPlan(text) {
+    const plan = prepareTextForReadPlan(text);
+    const readableText = applyFormulaVerbalizations(
+      plan.text,
+      plan.formulas.map((formula) => fallbackFormulaSpeech(formula))
+    );
+    return {
+      ...plan,
+      text: readableText,
+      formulas: [],
+      empty: readableText.length === 0,
+      usedLocalFormulaFallback: plan.formulas.length > 0,
+    };
   }
 
   function createAppendQueue(sourceBuffer, mediaSource) {
@@ -2221,6 +2245,122 @@ const KokoroTTSCore = (() => {
     };
   }
 
+  function normalizeVoiceCatalog(payload, fallbackCatalog = null) {
+    const source = payload && typeof payload === "object" ? payload : {};
+    const rawGroups = Array.isArray(source.groups) ? source.groups : [];
+    const groups = [];
+    const voiceIds = new Set();
+
+    for (const rawGroup of rawGroups) {
+      if (!rawGroup || typeof rawGroup !== "object") continue;
+      const groupTitle = String(
+        rawGroup.label_en || rawGroup.label_zh || rawGroup.group || rawGroup.id || ""
+      ).trim();
+      const rawVoices = Array.isArray(rawGroup.voices) ? rawGroup.voices : [];
+      const voices = [];
+      for (const rawVoice of rawVoices) {
+        if (!rawVoice || typeof rawVoice !== "object") continue;
+        const id = String(rawVoice.id || "").trim();
+        if (!id || voiceIds.has(id)) continue;
+        voiceIds.add(id);
+        const desc = String(rawVoice.label_en || rawVoice.label_zh || "").trim();
+        const label = rawVoice.label
+          ? String(rawVoice.label)
+          : (desc ? `${id} - ${desc}` : id);
+        voices.push({ id, label });
+      }
+      if (voices.length) {
+        groups.push({ group: groupTitle || "Voices", voices });
+      }
+    }
+
+    if (!groups.length) {
+      if (fallbackCatalog && fallbackCatalog !== payload) {
+        return normalizeVoiceCatalog(fallbackCatalog, null);
+      }
+      return {
+        defaultVoice: "",
+        defaultSpeed: 1.0,
+        groups: [],
+        speeds: [{ value: 1.0, label: "1x (default)" }],
+      };
+    }
+
+    const fallback =
+      fallbackCatalog && fallbackCatalog !== payload
+        ? normalizeVoiceCatalog(fallbackCatalog, null)
+        : null;
+    const rawSpeeds = Array.isArray(source.speeds) ? source.speeds : [];
+    const speedValues = [];
+    for (const item of rawSpeeds) {
+      const value =
+        item && typeof item === "object" ? Number(item.value) : Number(item);
+      if (Number.isFinite(value) && value > 0 && !speedValues.includes(value)) {
+        speedValues.push(value);
+      }
+    }
+    const fallbackSpeedValues = fallback
+      ? fallback.speeds.map((item) => item.value)
+      : [1.0];
+    const resolvedSpeedValues = speedValues.length
+      ? speedValues
+      : fallbackSpeedValues;
+    const rawDefaultSpeed = Number(source.default_speed ?? source.defaultSpeed);
+    const defaultSpeed = resolvedSpeedValues.includes(rawDefaultSpeed)
+      ? rawDefaultSpeed
+      : (fallback && resolvedSpeedValues.includes(fallback.defaultSpeed)
+        ? fallback.defaultSpeed
+        : resolvedSpeedValues[0]);
+    const speeds = resolvedSpeedValues.map((value) => ({
+      value,
+      label: `${value}x${value === defaultSpeed ? " (default)" : ""}`,
+    }));
+
+    const firstVoice = groups[0].voices[0].id;
+    const rawDefaultVoice = String(source.default_voice ?? source.defaultVoice ?? "").trim();
+    const defaultVoice = voiceIds.has(rawDefaultVoice)
+      ? rawDefaultVoice
+      : (fallback && voiceIds.has(fallback.defaultVoice)
+        ? fallback.defaultVoice
+        : firstVoice);
+
+    return {
+      defaultVoice,
+      defaultSpeed,
+      groups,
+      speeds,
+    };
+  }
+
+  function chooseVoiceSelection(catalog, currentVoice) {
+    const normalized = catalog && Array.isArray(catalog.groups)
+      ? catalog
+      : normalizeVoiceCatalog(catalog, null);
+    const ids = [];
+    for (const group of normalized.groups) {
+      for (const voice of group.voices) {
+        ids.push(voice.id);
+      }
+    }
+    const candidate = String(currentVoice || "").trim();
+    if (candidate && ids.includes(candidate)) return candidate;
+    if (normalized.defaultVoice && ids.includes(normalized.defaultVoice)) {
+      return normalized.defaultVoice;
+    }
+    return ids[0] || "";
+  }
+
+  function chooseSpeedSelection(catalog, currentSpeed) {
+    const normalized = catalog && Array.isArray(catalog.speeds)
+      ? catalog
+      : normalizeVoiceCatalog(catalog, null);
+    const values = normalized.speeds.map((item) => item.value);
+    const candidate = Number(currentSpeed);
+    if (Number.isFinite(candidate) && values.includes(candidate)) return candidate;
+    if (values.includes(normalized.defaultSpeed)) return normalized.defaultSpeed;
+    return values[0] || 1.0;
+  }
+
   return {
     SUPPORTED_TARGET_LANGUAGES,
     WEBM_OPUS_MIME,
@@ -2233,6 +2373,7 @@ const KokoroTTSCore = (() => {
     createRequestGate,
     createSelectionTools,
     deriveTranslationSettingsView,
+    fallbackFormulaSpeech,
     formatPlaybackProgress,
     formulaToReadableHtml,
     getLocalServiceControlState,
@@ -2241,7 +2382,10 @@ const KokoroTTSCore = (() => {
     isKokoroHealthResponse,
     latexToReadableFormula,
     mergeTranslationModelOptions,
+    chooseSpeedSelection,
     chooseTranslationModelFallback,
+    chooseVoiceSelection,
+    needsLlmReadPreparation,
     normalizeTranslationHealthSnapshot,
     normalizeTranslationPreferences,
     normalizeAudioBuffer,
@@ -2251,6 +2395,8 @@ const KokoroTTSCore = (() => {
     wrapMathSource,
     normalizeLlmSourceText,
     normalizeTargetLanguage,
+    normalizeVoiceCatalog,
+    prepareLocalReadPlan,
     prepareProgressiveReadPlan,
     prepareLatexForClipboard,
     prepareTextForRead,
@@ -2286,6 +2432,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
   const API_ORIGIN = new URL(API_BASE).origin;
   const API_URL = API_BASE + "/tts";
   const API_STREAM_URL = API_BASE + "/tts/stream";
+  const API_VOICES_URL = API_BASE + "/voices";
   const API_TRANSLATE_URL = API_BASE + "/translate";
   const API_TRANSLATE_HEALTH_URL = API_BASE + "/translate/health";
   const API_TRANSLATE_KEEPALIVE_URL = API_BASE + "/translate/model/keepalive";
@@ -2299,32 +2446,21 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
   const SHORTCUT = { ctrl: true, shift: true, key: "S" }; // Ctrl+Shift+S
 
   /* CATALOG:START */
-  const TTS_CATALOG = {"default_voice":"af_bella","default_speed":0.8,"speeds":[0.6,0.7,0.8,0.9,1.0,1.1,1.2],"groups":[{"id":"american_female","label_en":"American Female","label_zh":"美式女声","lang_code":"a","voices":[{"id":"af_bella","label_en":"Sweet","label_zh":"甜美"},{"id":"af_heart","label_en":"Warm","label_zh":"温暖"},{"id":"af_sky","label_en":"Bright","label_zh":"明亮活泼"},{"id":"af_nova","label_en":"Clear","label_zh":"自然清晰"},{"id":"af_jessica","label_en":"Professional","label_zh":"专业"},{"id":"af_alloy","label_en":"Neutral","label_zh":"中性"},{"id":"af_aoede","label_en":"Elegant","label_zh":"典雅"},{"id":"af_kore","label_en":"Crisp","label_zh":"清脆"},{"id":"af_nicole","label_en":"Soft","label_zh":"柔和"},{"id":"af_river","label_en":"Smooth","label_zh":"流畅"}]},{"id":"american_male","label_en":"American Male","label_zh":"美式男声","lang_code":"a","voices":[{"id":"am_adam","label_en":"Clear","label_zh":"年轻清晰"},{"id":"am_liam","label_en":"Warm","label_zh":"温暖阳光"},{"id":"am_michael","label_en":"Mature","label_zh":"成熟稳重"},{"id":"am_eric","label_en":"Energetic","label_zh":"活力感"},{"id":"am_echo","label_en":"Natural","label_zh":"自然流畅"},{"id":"am_fenrir","label_en":"Deep","label_zh":"低沉有力"}]},{"id":"british_female","label_en":"British Female","label_zh":"英式女声","lang_code":"b","voices":[{"id":"bf_emma","label_en":"British","label_zh":"标准英式"}]}]};
+  const TTS_CATALOG = {"default_voice":"Vivian","default_speed":1.0,"speeds":[0.6,0.7,0.8,0.9,1.0,1.1,1.2],"groups":[{"id":"chinese_female","label_en":"Chinese Female","label_zh":"中文女声","lang_code":"zh","voices":[{"id":"Vivian","label_en":"Bright Young","label_zh":"清亮年轻"},{"id":"Serena","label_en":"Warm Gentle","label_zh":"温柔亲切"}]},{"id":"chinese_male","label_en":"Chinese Male","label_zh":"中文男声","lang_code":"zh","voices":[{"id":"Uncle_Fu","label_en":"Mellow Deep","label_zh":"沉稳醇厚"},{"id":"Dylan","label_en":"Beijing Clear","label_zh":"北京清朗"},{"id":"Eric","label_en":"Sichuan Lively","label_zh":"成都明快"}]},{"id":"english_male","label_en":"English Male","label_zh":"英文男声","lang_code":"en","voices":[{"id":"Ryan","label_en":"Dynamic","label_zh":"活力节奏"},{"id":"Aiden","label_en":"Sunny American","label_zh":"阳光美式"}]},{"id":"multilingual_female","label_en":"Multilingual Female","label_zh":"多语女声","lang_code":"auto","voices":[{"id":"Ono_Anna","label_en":"Japanese Playful","label_zh":"日语俏皮"},{"id":"Sohee","label_en":"Korean Warm","label_zh":"韩语温暖"}]}]};
   /* CATALOG:END */
+
+  const FALLBACK_VOICE_CATALOG = KokoroTTSCore.normalizeVoiceCatalog(TTS_CATALOG);
 
   // Default settings (overridden by GM storage)
   const DEFAULTS = {
     settingsVersion: 4,
-    voice: TTS_CATALOG.default_voice,
-    speed: TTS_CATALOG.default_speed,
+    voice: FALLBACK_VOICE_CATALOG.defaultVoice,
+    speed: FALLBACK_VOICE_CATALOG.defaultSpeed,
     translationSource: "local",
     translationModels: {},
     translateModel: "",
     targetLanguage: "Simplified Chinese",
   };
-
-  const VOICES = TTS_CATALOG.groups.map((group) => ({
-    group: group.label_en,
-    voices: group.voices.map((voice) => ({
-      id: voice.id,
-      label: `${voice.id} - ${voice.label_en}`,
-    })),
-  }));
-
-  const SPEEDS = TTS_CATALOG.speeds.map((value) => ({
-    value,
-    label: `${value}x${value === DEFAULTS.speed ? " (default)" : ""}`,
-  }));
 
   // ════════════════════════════════════════════════════════
   //  State
@@ -2345,6 +2481,8 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
   let translationHealthPayload = null;
   let translationHealthError = "";
   let translationHealthStateKnown = false;
+  let activeVoiceCatalog = FALLBACK_VOICE_CATALOG;
+  let voiceCatalogRequestId = 0;
   let translationHealthRequestId = 0;
   let translationModelActionRequestId = 0;
   const translationSourceActionPending = new Set();
@@ -2355,17 +2493,21 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
   function loadSettings() {
     try {
       const saved = GM_getValue("kokoro-tts-settings", DEFAULTS);
-      const voiceExists = VOICES.some((group) =>
-        group.voices.some((voice) => voice.id === saved.voice)
+      const voice = KokoroTTSCore.chooseVoiceSelection(
+        activeVoiceCatalog,
+        saved && saved.voice
       );
-      const speedExists = SPEEDS.some((speed) => speed.value === saved.speed);
+      const speed = KokoroTTSCore.chooseSpeedSelection(
+        activeVoiceCatalog,
+        saved && saved.speed
+      );
       const translationPreferences = KokoroTTSCore.normalizeTranslationPreferences(saved);
       const targetLanguage = KokoroTTSCore.normalizeTargetLanguage(
-        saved.targetLanguage
+        saved && saved.targetLanguage
       );
       return {
-        voice: voiceExists ? saved.voice : DEFAULTS.voice,
-        speed: speedExists ? saved.speed : DEFAULTS.speed,
+        voice: voice || DEFAULTS.voice,
+        speed: Number.isFinite(speed) ? speed : DEFAULTS.speed,
         ...translationPreferences,
         targetLanguage,
         settingsVersion: DEFAULTS.settingsVersion,
@@ -2572,10 +2714,10 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     return row;
   }
 
-  function createVoiceSelect() {
-    const select = document.createElement("select");
-    select.id = "tts-voice-select";
-    for (const group of VOICES) {
+  function populateVoiceSelect(select) {
+    if (!select) return;
+    select.textContent = "";
+    for (const group of activeVoiceCatalog.groups) {
       const optgroup = document.createElement("optgroup");
       optgroup.label = group.group;
       for (const voice of group.voices) {
@@ -2585,17 +2727,39 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       }
       select.appendChild(optgroup);
     }
+    if (settings.voice) {
+      select.value = settings.voice;
+    }
+  }
+
+  function populateSpeedSelect(select) {
+    if (!select) return;
+    select.textContent = "";
+    for (const speed of activeVoiceCatalog.speeds) {
+      const option = new Option(speed.label, String(speed.value));
+      option.selected = speed.value === settings.speed;
+      select.appendChild(option);
+    }
+    select.value = String(settings.speed);
+  }
+
+  function renderVoiceCatalogControls(panel = settingsPanel) {
+    if (!panel) return;
+    populateVoiceSelect(panel.querySelector("#tts-voice-select"));
+    populateSpeedSelect(panel.querySelector("#tts-speed-select"));
+  }
+
+  function createVoiceSelect() {
+    const select = document.createElement("select");
+    select.id = "tts-voice-select";
+    populateVoiceSelect(select);
     return select;
   }
 
   function createSpeedSelect() {
     const select = document.createElement("select");
     select.id = "tts-speed-select";
-    for (const speed of SPEEDS) {
-      const option = new Option(speed.label, String(speed.value));
-      option.selected = speed.value === settings.speed;
-      select.appendChild(option);
-    }
+    populateSpeedSelect(select);
     return select;
   }
 
@@ -3916,7 +4080,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     });
 
     panel.querySelector("#tts-test-btn").addEventListener("click", (e) => {
-      const testText = "Hello, nice to meet you! This is a test of the Kokoro text to speech system.";
+      const testText = "Hello, nice to meet you! 你好，这是本地语音合成测试。";
       speak(testText, e.currentTarget);
     });
 
@@ -3951,6 +4115,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     renderTranslationSettingsState();
     // Check server status
     checkServerStatus();
+    refreshVoiceCatalog();
     checkTranslationStatus({
       preserveVisibleState:
         restoredCachedState || Boolean(translationHealthPayload),
@@ -4275,6 +4440,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
           dot.className = "tts-status-dot online";
           text.textContent = "Server online";
           text.style.color = "#81c784";
+          refreshVoiceCatalog();
         } else {
           updateLocalServiceControl(false, localServiceStartPending);
           dot.className = "tts-status-dot offline";
@@ -4295,6 +4461,38 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
         text.style.color = "#e57373";
       },
     });
+  }
+
+  function applyVoiceCatalog(payload) {
+    activeVoiceCatalog = KokoroTTSCore.normalizeVoiceCatalog(payload, TTS_CATALOG);
+    const nextVoice = KokoroTTSCore.chooseVoiceSelection(activeVoiceCatalog, settings.voice);
+    const nextSpeed = KokoroTTSCore.chooseSpeedSelection(activeVoiceCatalog, settings.speed);
+    if (nextVoice !== settings.voice || nextSpeed !== settings.speed) {
+      settings.voice = nextVoice || settings.voice;
+      settings.speed = Number.isFinite(nextSpeed) ? nextSpeed : settings.speed;
+      saveSettings(settings);
+    }
+    renderVoiceCatalogControls();
+  }
+
+  function refreshVoiceCatalog() {
+    const requestId = ++voiceCatalogRequestId;
+    try {
+      GM_xmlhttpRequest({
+        method: "GET",
+        url: API_VOICES_URL,
+        timeout: 3000,
+        onload: (resp) => {
+          if (requestId !== voiceCatalogRequestId || resp.status !== 200) return;
+          try {
+            const payload = JSON.parse(resp.responseText || "{}");
+            applyVoiceCatalog(payload);
+          } catch {}
+        },
+        onerror: () => {},
+        ontimeout: () => {},
+      });
+    } catch {}
   }
 
   function renderTranslationModelOptions(options, selectedModel) {
@@ -5538,15 +5736,42 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     });
   }
 
+  function hasReachableReadLlm() {
+    if (!translationHealthStateKnown) {
+      restoreTranslationHealthSnapshot();
+    }
+    if (!String(settings.translateModel || "").trim()) {
+      return false;
+    }
+    if (translationHealthStateKnown && !translationDiscoveryReady) {
+      return false;
+    }
+    return true;
+  }
+
+  function markReadLlmUnavailable() {
+    translationDiscoveryReady = false;
+    translationHealthStateKnown = true;
+  }
+
   async function resolveFormulaReadPlan(plan, context, generation) {
     if (!plan.formulas || plan.formulas.length === 0) {
       return plan;
     }
-    const verbalizations = await fetchFormulaVerbalizations(
-      plan.formulas,
-      context,
-      generation
-    );
+    let verbalizations = plan.formulas.map(fallbackFormulaSpeech);
+    if (hasReachableReadLlm()) {
+      try {
+        verbalizations = await fetchFormulaVerbalizations(
+          plan.formulas,
+          context,
+          generation
+        );
+      } catch (error) {
+        if (!requestGate.isCurrent(generation)) throw error;
+        markReadLlmUnavailable();
+        console.warn("[Kokoro TTS] Formula verbalization failed; using local rules", error);
+      }
+    }
     const readableText = KokoroTTSCore.applyFormulaVerbalizations(
       plan.text,
       verbalizations
@@ -5560,6 +5785,14 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
   }
 
   async function prepareReadableTextForSpeak(text, context, generation) {
+    const localPlan = KokoroTTSCore.prepareLocalReadPlan(text);
+    if (!KokoroTTSCore.needsLlmReadPreparation(text) && !localPlan.empty) {
+      return localPlan;
+    }
+    if (!hasReachableReadLlm() && !localPlan.empty) {
+      return localPlan;
+    }
+
     let readPreparationError = null;
     let englishTranslationError = null;
 
@@ -5620,14 +5853,14 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       console.warn("[Kokoro TTS] English translation fallback failed; falling back to local cleanup", error);
     }
 
-    const plan = KokoroTTSCore.prepareTextForReadPlan(text);
-    if (plan.formulas.length === 0) {
-      if (plan.empty && (readPreparationError || englishTranslationError)) {
-        throw new Error("Cannot prepare English text. Restart local server and check Ollama.");
-      }
-      return plan;
+    markReadLlmUnavailable();
+    if (!localPlan.empty) {
+      return localPlan;
     }
-    return resolveFormulaReadPlan(plan, text, generation);
+    if (readPreparationError || englishTranslationError) {
+      throw new Error("Cannot prepare text for reading.");
+    }
+    return localPlan;
   }
 
   function removeTranslationCard(container) {
@@ -6071,10 +6304,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
   }
 
   function fallbackFormulaSpeech(formula) {
-    const spoken = KokoroTTSCore.verbalizeSimpleFormula(formula);
-    return spoken && spoken !== "formula omitted"
-      ? spoken.replace(/^formula:\s*/i, "").trim()
-      : "formula omitted";
+    return KokoroTTSCore.fallbackFormulaSpeech(formula);
   }
 
   function isSmallOllamaModel(model) {
@@ -6259,8 +6489,11 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     let formulasReady = false;
     let formulaVerbalizations = [];
     const localFormulaVerbalizations = plan.formulas.map(fallbackFormulaSpeech);
-    const useLocalFormulaRules = isSmallOllamaModel(settings.translateModel) &&
-      localFormulaVerbalizations.every((value) => value && value !== "formula omitted");
+    const llmAvailable = hasReachableReadLlm();
+    const useLocalFormulaRules = !llmAvailable || (
+      isSmallOllamaModel(settings.translateModel) &&
+      localFormulaVerbalizations.every((value) => value && value !== "formula omitted")
+    );
     const formulaPromise = useLocalFormulaRules
       ? Promise.resolve(localFormulaVerbalizations).then((values) => {
           formulasReady = true;
@@ -6278,6 +6511,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
         }).catch((error) => {
           formulasReady = true;
           formulaVerbalizations = [];
+          markReadLlmUnavailable();
           console.warn("[Kokoro TTS] Background formula verbalization failed", error);
           return [];
         });

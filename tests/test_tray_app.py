@@ -173,6 +173,62 @@ class TrayOwnershipTests(unittest.TestCase):
         thread.assert_called_once()
         thread.return_value.start.assert_called_once_with()
 
+    def test_start_server_does_not_block_on_remote_ssh_tunnel(self):
+        app = self.make_app()
+        app.settings["remote_ollama"] = {
+            **tray_app.default_remote_ollama_settings(),
+            "enabled": True,
+            "connection_mode": "ssh",
+            "host": "ai-server",
+        }
+        app.show_error = Mock()
+        process = Mock()
+        process.poll.return_value = None
+        log_handle = Mock()
+        fake_socket = Mock()
+        fake_socket.__enter__ = Mock(return_value=fake_socket)
+        fake_socket.__exit__ = Mock(return_value=False)
+        fake_socket.connect_ex.return_value = 1
+        startup_info = Mock(dwFlags=0)
+        app_data_directory = Mock()
+
+        with patch.object(app, "get_health", return_value=None), patch.object(
+            app,
+            "ensure_remote_ollama_tunnel",
+        ) as ensure_tunnel, patch.object(
+            app,
+            "start_addin_host",
+            return_value=True,
+        ), patch.object(
+            tray_app,
+            "APP_DATA_DIR",
+            app_data_directory,
+        ), patch.object(
+            tray_app.socket,
+            "socket",
+            return_value=fake_socket,
+        ), patch(
+            "builtins.open",
+            return_value=log_handle,
+        ), patch.object(
+            tray_app.subprocess,
+            "STARTUPINFO",
+            return_value=startup_info,
+        ), patch.object(
+            tray_app.subprocess,
+            "Popen",
+            return_value=process,
+        ) as popen, patch.object(
+            tray_app.threading,
+            "Thread",
+        ):
+            app.start_server()
+
+        ensure_tunnel.assert_not_called()
+        app.show_error.assert_not_called()
+        popen.assert_called_once()
+        self.assertNotIn("KOKORO_OLLAMA_SOURCES", popen.call_args.kwargs["env"])
+
 
 class TrayAutoStartTests(unittest.TestCase):
     def make_app(self):
@@ -885,6 +941,17 @@ class TrayRemoteOllamaTests(unittest.TestCase):
         self.assertFalse(connected)
         self.assertEqual(app.settings["remote_ollama"], saved)
         self.assertTrue(app.settings["remote_ollama"]["enabled"])
+        save.assert_not_called()
+        app.show_error.assert_not_called()
+
+        with patch.object(
+            tray_app,
+            "RemoteOllamaTunnel",
+            return_value=failed_tunnel,
+        ), patch.object(tray_app, "save_settings") as save:
+            connected_notified = app.ensure_remote_ollama_tunnel(notify_error=True)
+
+        self.assertFalse(connected_notified)
         save.assert_not_called()
         app.show_error.assert_called_once_with("Remote Service", "offline")
 

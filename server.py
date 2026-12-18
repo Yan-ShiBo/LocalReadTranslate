@@ -46,6 +46,7 @@ from audio_encoding import (
     AudioEncodingError,
     WebMOpusEncoder,
     encode_ogg_opus,
+    time_stretch_pcm,
     validate_ffmpeg,
 )
 from document_formula import (
@@ -88,12 +89,19 @@ SAMPLE_RATE = 24000
 SEGMENT_SILENCE_MS = int(os.environ.get("KOKORO_SEGMENT_SILENCE_MS", "0"))
 FADE_MS = int(os.environ.get("KOKORO_FADE_MS", "0"))
 WARMUP_ENABLED = os.environ.get("KOKORO_WARMUP", "1") != "0"
+QWEN_TTS_MODEL_ID = os.environ.get(
+    "QWEN_TTS_MODEL_ID", "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
+)
+QWEN_TTS_LOCAL_MODEL_DIR = (
+    Path(__file__).resolve().parent / "models" / "Qwen3-TTS-12Hz-1.7B-CustomVoice"
+)
+QWEN_TTS_MODEL_PATH = os.environ.get("QWEN_TTS_MODEL_PATH", "").strip()
 SUPPORTED_AUDIO_FORMATS = {"wav", "ogg"}
 STREAM_CHUNK_BYTES = 16384
 OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
-OLLAMA_TRANSLATE_MODEL = os.environ.get("OLLAMA_TRANSLATE_MODEL", "translategemma:4b")
-OLLAMA_FORMULA_MODEL = os.environ.get("OLLAMA_FORMULA_MODEL", "translategemma:4b")
-OLLAMA_READ_MODEL = os.environ.get("OLLAMA_READ_MODEL", "translategemma:4b")
+OLLAMA_TRANSLATE_MODEL = os.environ.get("OLLAMA_TRANSLATE_MODEL", "qwen3.5:9b")
+OLLAMA_FORMULA_MODEL = os.environ.get("OLLAMA_FORMULA_MODEL", "qwen3.5:9b")
+OLLAMA_READ_MODEL = os.environ.get("OLLAMA_READ_MODEL", "qwen3.5:9b")
 OLLAMA_TRANSLATE_TIMEOUT = float(os.environ.get("OLLAMA_TRANSLATE_TIMEOUT", "90"))
 OLLAMA_KEEP_ALIVE_PIN_VALUE = os.environ.get("OLLAMA_KEEP_ALIVE_PIN_VALUE", "-1m")
 MATH_GLOSSARY_FILE = Path(__file__).resolve().parent / "config" / "math_glossary.json"
@@ -415,10 +423,104 @@ def _math_glossary_prompt(lang: str = "zh", max_symbols: int = 40) -> str:
 # ════════════════════════════════════════════════════════════════
 
 pipeline = None
-british_pipeline = None
 inference_lock = asyncio.Lock()
 _tts_model_load_lock = threading.Lock()
 actual_device = None
+
+
+def _resolve_tts_model_source() -> str:
+    if QWEN_TTS_MODEL_PATH:
+        return QWEN_TTS_MODEL_PATH
+    if (QWEN_TTS_LOCAL_MODEL_DIR / "config.json").is_file():
+        return str(QWEN_TTS_LOCAL_MODEL_DIR)
+    return QWEN_TTS_MODEL_ID
+
+
+def _split_tts_chunks(text: str, max_chars: int = 180) -> list[str]:
+    normalized = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not normalized:
+        return []
+
+    chunks: list[str] = []
+    for paragraph in re.split(r"\n+", normalized):
+        paragraph = re.sub(r"\s+", " ", paragraph).strip()
+        if not paragraph:
+            continue
+        sentences = [
+            part.strip()
+            for part in re.split(r"(?<=[。！？!?]|(?<!\d)\.(?!\d))\s*", paragraph)
+            if part and part.strip()
+        ]
+        if not sentences:
+            sentences = [paragraph]
+
+        current = ""
+        for sentence in sentences:
+            if len(sentence) > max_chars:
+                if current:
+                    chunks.append(current)
+                    current = ""
+                for piece in re.split(r"(?<=[，,;；:：])\s*", sentence):
+                    piece = piece.strip()
+                    if not piece:
+                        continue
+                    if len(current) + len(piece) + (1 if current else 0) <= max_chars:
+                        current = f"{current} {piece}".strip() if current else piece
+                    else:
+                        if current:
+                            chunks.append(current)
+                        current = piece
+                continue
+            candidate = f"{current} {sentence}".strip() if current else sentence
+            if len(candidate) <= max_chars:
+                current = candidate
+            else:
+                chunks.append(current)
+                current = sentence
+        if current:
+            chunks.append(current)
+    return chunks or [normalized]
+
+
+def _resample_audio_linear(
+    audio: np.ndarray,
+    source_rate: int,
+    target_rate: int,
+) -> np.ndarray:
+    samples = np.asarray(audio, dtype=np.float32).reshape(-1)
+    if samples.size == 0 or source_rate == target_rate or source_rate <= 0 or target_rate <= 0:
+        return samples
+    target_length = max(1, int(round(samples.size * target_rate / source_rate)))
+    x_old = np.linspace(0.0, 1.0, samples.size, endpoint=False)
+    x_new = np.linspace(0.0, 1.0, target_length, endpoint=False)
+    return np.interp(x_new, x_old, samples).astype(np.float32)
+
+
+class Qwen3TTSPipeline:
+    """Adapter exposing Qwen3-TTS CustomVoice through the streaming pipeline interface."""
+
+    def __init__(self, model, sample_rate: int = SAMPLE_RATE):
+        self.model = model
+        self.sample_rate = sample_rate
+
+    def __call__(self, text: str, voice: str = DEFAULT_VOICE, speed: float = DEFAULT_SPEED):
+        chunks = _split_tts_chunks(text)
+        for chunk in chunks:
+            wavs, sr = self.model.generate_custom_voice(
+                text=chunk,
+                language="Auto",
+                speaker=voice,
+            )
+            if not wavs:
+                continue
+            segment = np.asarray(wavs[0], dtype=np.float32).reshape(-1)
+            if segment.size == 0:
+                continue
+            if int(sr) != self.sample_rate:
+                segment = _resample_audio_linear(segment, int(sr), self.sample_rate)
+            if abs(float(speed) - 1.0) >= 1e-3:
+                segment = time_stretch_pcm(segment, self.sample_rate, float(speed))
+            yield chunk, None, segment
 
 
 def resolve_device(device_cfg: str) -> str:
@@ -429,21 +531,23 @@ def resolve_device(device_cfg: str) -> str:
 
 
 def _tts_model_is_loaded() -> bool:
-    return pipeline is not None and british_pipeline is not None
+    return pipeline is not None
 
 
 def _load_tts_model() -> None:
-    """Load and warm the local Kokoro pipelines without publishing partial state."""
-    global pipeline, british_pipeline, actual_device
+    """Load and warm the local Qwen3-TTS pipeline without publishing partial state."""
+    global pipeline, actual_device
 
     if torch is None:
         raise RuntimeError("PyTorch is required to start the TTS model")
 
     selected_device = resolve_device(DEVICE)
+    model_source = _resolve_tts_model_source()
 
     print()
     print("=" * 60)
-    print("[LOADING] Kokoro TTS model...")
+    print("[LOADING] Qwen3-TTS CustomVoice model...")
+    print(f"   Source: {model_source}")
     print(f"   Device: {selected_device}")
     if selected_device == "cuda":
         gpu_name = torch.cuda.get_device_name(0)
@@ -455,32 +559,31 @@ def _load_tts_model() -> None:
 
     t0 = time.time()
     try:
-        from kokoro import KPipeline
+        from qwen_tts import Qwen3TTSModel
 
-        loaded_pipeline = KPipeline(
-            lang_code="a",
-            repo_id="hexgrad/Kokoro-82M",
-            device=selected_device,
-        )
-        loaded_british_pipeline = KPipeline(
-            lang_code="b",
-            repo_id="hexgrad/Kokoro-82M",
-            model=loaded_pipeline.model,
-            device=selected_device,
-        )
+        if selected_device == "cuda":
+            bf16_supported = getattr(torch.cuda, "is_bf16_supported", lambda: False)()
+            load_kwargs = {
+                "device_map": "cuda:0",
+                "dtype": torch.bfloat16 if bf16_supported else torch.float16,
+                "attn_implementation": "sdpa",
+            }
+        else:
+            load_kwargs = {
+                "device_map": "cpu",
+                "dtype": torch.float32,
+            }
+
+        loaded_model = Qwen3TTSModel.from_pretrained(model_source, **load_kwargs)
+        loaded_pipeline = Qwen3TTSPipeline(loaded_model, sample_rate=SAMPLE_RATE)
 
         if WARMUP_ENABLED:
             print("[WARMUP] Running initial inference...")
             warmup_started = time.time()
-            warmup_pipeline = (
-                loaded_british_pipeline
-                if VOICE_LANG_CODES[VOICE] == "b"
-                else loaded_pipeline
-            )
-            _run_pipeline_inference(warmup_pipeline, "Hello.", VOICE, DEFAULT_SPEED)
+            _run_pipeline_inference(loaded_pipeline, "你好，Hello。", VOICE, DEFAULT_SPEED)
             print(f"[WARMUP] Done in {time.time() - warmup_started:.2f}s")
     except ImportError:
-        print("[ERROR] Cannot import kokoro. Please install: pip install kokoro>=0.9.4")
+        print("[ERROR] Cannot import qwen_tts. Please install: pip install qwen-tts==0.1.1")
         raise
     except Exception as error:
         print(f"[ERROR] Model loading failed: {error}")
@@ -488,7 +591,6 @@ def _load_tts_model() -> None:
 
     actual_device = selected_device
     pipeline = loaded_pipeline
-    british_pipeline = loaded_british_pipeline
 
     print()
     print("=" * 60)
@@ -540,7 +642,7 @@ def _start_watchdog():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Prepare the API; load the local TTS model only when TTS is requested."""
-    global pipeline, british_pipeline, actual_device
+    global pipeline, actual_device
 
     _start_watchdog()
 
@@ -549,7 +651,7 @@ async def lifespan(app: FastAPI):
     print()
     print("=" * 60)
     print(f"[READY] API server: http://{HOST}:{PORT}")
-    print("[TTS] Kokoro model will load on the first TTS request")
+    print("[TTS] Qwen3-TTS model will load on the first TTS request")
     print(f"[TEST]  Page:   http://{HOST}:{PORT}/")
     print(f"[HEALTH] Check: http://{HOST}:{PORT}/health")
     print("=" * 60)
@@ -563,7 +665,6 @@ async def lifespan(app: FastAPI):
             print("[STOP] Releasing model resources...")
         with _tts_model_load_lock:
             pipeline = None
-            british_pipeline = None
             actual_device = None
         if loaded_device == "cuda" and torch:
             torch.cuda.empty_cache()
@@ -574,9 +675,9 @@ async def lifespan(app: FastAPI):
 # ════════════════════════════════════════════════════════════════
 
 app = FastAPI(
-    title="Kokoro TTS 本地服务",
-    description="本地运行的高质量英文 TTS 服务（Kokoro 82M）",
-    version="1.7.21",
+    title="Qwen3-TTS 本地服务",
+    description="本地运行的高音质中英混读 TTS 服务（Qwen3-TTS-12Hz-1.7B-CustomVoice）",
+    version="1.8.0",
     lifespan=lifespan,
 )
 
@@ -597,6 +698,42 @@ app.add_middleware(
 #  数据模型
 # ════════════════════════════════════════════════════════════════
 
+LEGACY_KOKORO_VOICE_ALIASES = {
+    "af_bella": "Vivian",
+    "af_sky": "Vivian",
+    "af_nova": "Vivian",
+    "af_kore": "Vivian",
+    "af_alloy": "Vivian",
+    "af_river": "Vivian",
+    "af_heart": "Serena",
+    "af_jessica": "Serena",
+    "af_aoede": "Serena",
+    "af_nicole": "Serena",
+    "bf_emma": "Serena",
+    "bf_alice": "Serena",
+    "bf_isabella": "Serena",
+    "bf_lily": "Serena",
+    "am_adam": "Ryan",
+    "am_eric": "Ryan",
+    "am_echo": "Ryan",
+    "am_liam": "Aiden",
+    "am_michael": "Uncle_Fu",
+    "am_fenrir": "Uncle_Fu",
+    "bm_daniel": "Ryan",
+    "bm_fable": "Ryan",
+    "bm_george": "Uncle_Fu",
+    "bm_lewis": "Uncle_Fu",
+    "zf_xiaobei": "Vivian",
+    "zf_xiaoni": "Vivian",
+    "zf_xiaoxiao": "Vivian",
+    "zf_xiaoyi": "Serena",
+    "zm_yunjian": "Uncle_Fu",
+    "zm_yunxi": "Dylan",
+    "zm_yunxia": "Dylan",
+    "zm_yunyang": "Uncle_Fu",
+}
+
+
 class TTSRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -607,9 +744,14 @@ class TTSRequest(BaseModel):
     @field_validator("voice")
     @classmethod
     def validate_voice(cls, value):
-        if value is not None and value not in AVAILABLE_VOICES:
-            raise ValueError(f"不支持的声音：{value}")
-        return value
+        if value is None:
+            return None
+        if value in AVAILABLE_VOICES:
+            return value
+        mapped = LEGACY_KOKORO_VOICE_ALIASES.get(value)
+        if mapped and mapped in AVAILABLE_VOICES:
+            return mapped
+        raise ValueError(f"不支持的声音：{value}")
 
 
 # ════════════════════════════════════════════════════════════════
@@ -969,7 +1111,7 @@ def _run_inference(text: str, voice: str, speed: float):
 
 
 def _select_pipeline_for_voice(voice: str):
-    return british_pipeline if VOICE_LANG_CODES[voice] == "b" else pipeline
+    return pipeline
 
 
 def _select_audio_format(format_query: Optional[str], accept: Optional[str]) -> str:
@@ -2093,7 +2235,7 @@ _READ_PLACEHOLDER_PATTERN = re.compile(r"__MATH_(\d+)__")
 _CJK_PUNCTUATION = set("，。！？；：、（）《》“”‘’—…·")
 
 
-def _clean_english_read_segment(text: str) -> str:
+def _clean_read_segment(text: str) -> str:
     value = str(text or "")
     value = re.sub(r"```[\s\S]*?```", " ", value)
     value = re.sub(r"~~~[\s\S]*?~~~", " ", value)
@@ -2104,6 +2246,13 @@ def _clean_english_read_segment(text: str) -> str:
     value = re.sub(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b", " ", value)
     value = re.sub(r"\[\d+(?:,\s*\d+)*\]", " ", value)
     value = re.sub(r"\(\s*(?:fig|figure|table|eq|equation)\.?\s*\d+\s*\)", " ", value, flags=re.IGNORECASE)
+    value = re.sub(r"\s+", " ", value)
+    value = re.sub(r"\s+([.,;:!?，。；：！？])", r"\1", value)
+    return value.strip()
+
+
+def _clean_english_read_segment(text: str) -> str:
+    value = _clean_read_segment(text)
     value = re.sub(r"[\u3400-\u9fff\uf900-\ufaff]+", " ", value)
     value = re.sub(r"\s+", " ", value)
     value = re.sub(r"\s+([.,;:!?])", r"\1", value)
@@ -2461,7 +2610,6 @@ def _call_ollama_read_prepare(
 ) -> str:
     protected_text, formulas = _protect_formulas(text)
     formula_context = _limit_model_context(context or text, model, "formula") or ""
-    translation_context_source = _normalize_llm_source_text(context or text)
 
     formula_verbalizations: list[str] = []
     if formulas:
@@ -2472,8 +2620,16 @@ def _call_ollama_read_prepare(
                 formula_context,
             )
         except Exception as error:
-            print(f"[WARN] Formula read verbalization failed, using omission fallback: {error}")
-            formula_verbalizations = ["formula omitted"] * len(formulas)
+            print(f"[WARN] Formula read verbalization failed, using local rule fallback: {error}")
+            prefer_zh = _contains_cjk(text)
+            formula_verbalizations = [
+                (
+                    _rule_describe_formula_zh(original)
+                    if prefer_zh
+                    else _rule_describe_formula_en(original)
+                ) or _rule_describe_formula_en(original) or "formula omitted"
+                for _, original in formulas
+            ]
 
     pieces: list[str] = []
     for kind, value in _split_protected_read_segments(protected_text):
@@ -2484,26 +2640,13 @@ def _call_ollama_read_prepare(
             else:
                 pieces.append("formula omitted")
             continue
-        if kind == "zh":
-            segment_context = _normalize_translation_context(
-                translation_context_source,
-                value,
-                model,
-                "read_translation",
-            ) or (formula_context or None)
-            translated = _translate_read_chinese_segment(value, model, segment_context)
-            if translated:
-                pieces.append(translated)
-            continue
-        cleaned = _clean_english_read_segment(value)
+        cleaned = _clean_read_segment(value)
         if cleaned:
             pieces.append(cleaned)
 
     prepared = _normalize_prepared_read_text(" ".join(pieces))
     if not prepared:
-        prepared = _call_ollama_read_prepare_whole(text, model)
-    if _contains_cjk(prepared):
-        prepared = _remove_remaining_cjk_for_tts(prepared)
+        prepared = _clean_read_segment(text)
     return prepared
 
 
@@ -3493,7 +3636,7 @@ async def health_check():
         "ready": True,
         "api_ready": True,
         "tts_model_loaded": tts_model_loaded,
-        "model": "Kokoro-82M",
+        "model": "Qwen3-TTS-12Hz-1.7B-CustomVoice",
         "device": actual_device if tts_model_loaded else None,
         "gpu": (
             torch.cuda.get_device_name(0)
@@ -3545,7 +3688,7 @@ async def test_page():
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kokoro TTS 本地测试</title>
+<title>Qwen3-TTS 本地测试</title>
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
   body {
@@ -3637,11 +3780,11 @@ async def test_page():
 </head>
 <body>
 <div class="card">
-  <h1>🎙️ Kokoro TTS 本地测试</h1>
-  <p class="subtitle">输入英文文本，选择声音，点击朗读</p>
+  <h1>🎙️ Qwen3-TTS 本地测试</h1>
+  <p class="subtitle">输入中文、英文或中英混读文本，选择声音，点击朗读</p>
 
-  <label for="text">英文文本</label>
-  <textarea id="text" placeholder="Type English text here...">Hello! Welcome to the Kokoro text-to-speech system. This lightweight model delivers amazingly natural English pronunciation with near real-time speed.</textarea>
+  <label for="text">朗读文本</label>
+  <textarea id="text" placeholder="输入中文或英文文本...">你好！欢迎使用本地 Qwen3-TTS 语音合成系统。它支持自然流畅的中英文混读，比如 Transformer architecture 和 Local Read Translate。</textarea>
 
   <div class="row">
     <div>
@@ -3839,7 +3982,7 @@ if __name__ == "__main__":
     import uvicorn
 
     print()
-    print("[START] Kokoro TTS local server starting...")
+    print("[START] Qwen3-TTS local server starting...")
     print()
 
     # Check if port is already in use

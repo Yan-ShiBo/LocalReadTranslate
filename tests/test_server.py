@@ -155,18 +155,19 @@ assert server.torch is None
         class FakeTorch:
             cuda = FakeCuda()
 
-        class CountingPipeline:
-            def __init__(self, **kwargs):
-                pipeline_constructions.append(kwargs)
-                self.model = kwargs.get("model") or object()
+        class CountingQwenModel:
+            @classmethod
+            def from_pretrained(cls, *args, **kwargs):
+                pipeline_constructions.append((args, kwargs))
+                return cls()
 
-        fake_kokoro = types.SimpleNamespace(KPipeline=CountingPipeline)
+        fake_qwen_tts = types.SimpleNamespace(Qwen3TTSModel=CountingQwenModel)
 
         async def exercise():
             with patch.object(server, "validate_ffmpeg"), patch.object(
                 server, "torch", FakeTorch()
             ), patch.object(server, "WARMUP_ENABLED", False), patch.dict(
-                sys.modules, {"kokoro": fake_kokoro}
+                sys.modules, {"qwen_tts": fake_qwen_tts}
             ), patch.object(
                 server,
                 "_call_ollama_translate_raw",
@@ -181,7 +182,6 @@ assert server.torch is None
                     )
                     self.assertEqual(response.translated_text, "远程翻译结果")
                     self.assertIsNone(server.pipeline)
-                    self.assertIsNone(server.british_pipeline)
 
         asyncio.run(exercise())
         self.assertEqual(pipeline_constructions, [])
@@ -190,10 +190,8 @@ assert server.torch is None
         async def exercise():
             with patch.object(server, "validate_ffmpeg") as validate, patch.object(
                 server, "torch", None
-            ), patch.object(server, "pipeline", None), patch.object(
-                server, "british_pipeline", None
-            ), patch.dict(
-                sys.modules, {"kokoro": None}
+            ), patch.object(server, "pipeline", None), patch.dict(
+                sys.modules, {"qwen_tts": None}
             ), patch.object(
                 server,
                 "_call_ollama_translate_raw",
@@ -317,20 +315,17 @@ class ApiTests(unittest.TestCase):
         self.print_patcher = patch("builtins.print")
         self.print_patcher.start()
         self.original_pipeline = server.pipeline
-        self.original_british_pipeline = server.british_pipeline
         self.original_inference_lock = server.inference_lock
         self.original_actual_device = server.actual_device
         self.original_pinned_ollama_models = set(server.PINNED_OLLAMA_MODELS)
         server.PINNED_OLLAMA_MODELS.clear()
         server.pipeline = FakePipeline()
-        server.british_pipeline = FakePipeline()
         server.inference_lock = asyncio.Lock()
         server.actual_device = "cpu"
         self.client = TestClient(server.app)
 
     def tearDown(self):
         server.pipeline = self.original_pipeline
-        server.british_pipeline = self.original_british_pipeline
         server.inference_lock = self.original_inference_lock
         server.actual_device = self.original_actual_device
         server.PINNED_OLLAMA_MODELS.clear()
@@ -340,7 +335,7 @@ class ApiTests(unittest.TestCase):
     def test_tts_returns_wav_and_uses_requested_settings(self):
         response = self.client.post(
             "/tts",
-            json={"text": "Hello world", "voice": "af_bella", "speed": 1.0},
+            json={"text": "你好 world", "voice": "Vivian", "speed": 1.0},
         )
 
         self.assertEqual(response.status_code, 200)
@@ -348,17 +343,15 @@ class ApiTests(unittest.TestCase):
         self.assertTrue(response.content.startswith(b"RIFF"))
         self.assertEqual(
             server.pipeline.calls,
-            [("Hello world", "af_bella", 1.0)],
+            [("你好 world", "Vivian", 1.0)],
         )
 
     def test_first_tts_request_loads_model_on_demand(self):
         server.pipeline = None
-        server.british_pipeline = None
         server.actual_device = None
 
         def fake_load_model():
             server.pipeline = FakePipeline()
-            server.british_pipeline = FakePipeline()
             server.actual_device = "cpu"
 
         with patch.object(
@@ -375,7 +368,6 @@ class ApiTests(unittest.TestCase):
 
     def test_concurrent_first_tts_requests_load_model_once(self):
         server.pipeline = None
-        server.british_pipeline = None
         server.actual_device = None
         original_ensure_loaded = getattr(server, "_ensure_tts_model_loaded", None)
         callers_ready = threading.Barrier(2)
@@ -386,7 +378,6 @@ class ApiTests(unittest.TestCase):
 
         def fake_load_model():
             server.pipeline = FakePipeline()
-            server.british_pipeline = FakePipeline()
             server.actual_device = "cpu"
 
         async def exercise():
@@ -415,7 +406,7 @@ class ApiTests(unittest.TestCase):
     def test_ogg_query_returns_opus(self):
         response = self.client.post(
             "/tts?format=ogg",
-            json={"text": "Hello world", "voice": "af_bella", "speed": 1.0},
+            json={"text": "Hello world", "voice": "Vivian", "speed": 1.0},
         )
 
         self.assertEqual(response.status_code, 200)
@@ -424,7 +415,7 @@ class ApiTests(unittest.TestCase):
         self.assertIn(b"OpusHead", response.content[:256])
         self.assertEqual(
             server.pipeline.calls,
-            [("Hello world", "af_bella", 1.0)],
+            [("Hello world", "Vivian", 1.0)],
         )
 
     def test_accept_ogg_returns_opus(self):
@@ -515,17 +506,38 @@ class ApiTests(unittest.TestCase):
 
         self.assertEqual(server.pipeline.calls, [])
 
-    def test_british_voice_uses_british_pipeline(self):
+    def test_english_voice_uses_unified_pipeline(self):
         response = self.client.post(
             "/tts",
-            json={"text": "Schedule", "voice": "bf_emma", "speed": 0.8},
+            json={"text": "Schedule", "voice": "Ryan", "speed": 0.8},
         )
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(server.pipeline.calls, [])
         self.assertEqual(
-            server.british_pipeline.calls,
-            [("Schedule", "bf_emma", 0.8)],
+            server.pipeline.calls,
+            [("Schedule", "Ryan", 0.8)],
+        )
+
+    def test_legacy_kokoro_voices_map_to_qwen_speakers(self):
+        cases = [
+            ("af_bella", "Vivian"),
+            ("am_adam", "Ryan"),
+            ("bf_emma", "Serena"),
+        ]
+        for legacy_voice, expected_speaker in cases:
+            with self.subTest(legacy_voice=legacy_voice):
+                response = self.client.post(
+                    "/tts",
+                    json={"text": "Hello", "voice": legacy_voice, "speed": 1.0},
+                )
+                self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            server.pipeline.calls,
+            [
+                ("Hello", "Vivian", 1.0),
+                ("Hello", "Ryan", 1.0),
+                ("Hello", "Serena", 1.0),
+            ],
         )
 
     def test_blank_text_is_rejected(self):
@@ -643,10 +655,10 @@ class ApiTests(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["model"], "translategemma:4b")
+        self.assertEqual(response.json()["model"], "qwen3.5:9b")
         call.assert_called_once_with(
             "B 0 (x) -> D w\n\n中文说明",
-            "translategemma:4b",
+            "qwen3.5:9b",
             "Simplified Chinese",
             None,
         )
@@ -907,7 +919,7 @@ class ApiTests(unittest.TestCase):
         self.assertNotIn("下标", payload["translated_text"])
         translate_call.assert_called_once_with(
             "This stage uses __MATH_0__.",
-            "translategemma:4b",
+            "qwen3.5:9b",
             "English",
             None,
         )
@@ -1031,14 +1043,14 @@ class ApiTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         payload = response.json()
-        self.assertEqual(payload["model"], "translategemma:4b")
+        self.assertEqual(payload["model"], "qwen3.5:9b")
         self.assertEqual(
             payload["prepared_text"],
             "This stage uses B zero of x mapped to D w.",
         )
         call.assert_called_once_with(
             "这一阶段是：\n\nB 0 (x) -> D w",
-            "translategemma:4b",
+            "qwen3.5:9b",
             "",
         )
 
@@ -1069,20 +1081,9 @@ class ApiTests(unittest.TestCase):
         )
 
     def test_read_prepare_splits_english_chinese_and_formula(self):
-        def translate_side_effect(text, model, target_language, context):
-            self.assertEqual(model, "translategemma:4b")
-            self.assertEqual(target_language, "English")
-            self.assertIsNone(context)
-            if text == "其中":
-                return "where"
-            if text == "是候选函数。":
-                return "is a candidate function."
-            raise AssertionError(f"unexpected translation chunk: {text!r}")
-
         with patch.object(
             server,
             "_call_ollama_translate_raw",
-            side_effect=translate_side_effect,
         ) as translate_call, patch.object(
             server,
             "_call_ollama_formula_verbalization",
@@ -1099,13 +1100,13 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
             response.json()["prepared_text"],
-            "This sentence stays English. where B theta of x is a candidate function.",
+            "This sentence stays English. 其中 B theta of x 是候选函数。",
         )
-        self.assertEqual(translate_call.call_count, 2)
+        translate_call.assert_not_called()
         formula_call.assert_called_once_with(
             [r"[[MATH: B_\theta(x)]]"],
-            "translategemma:4b",
-            "",
+            "qwen3.5:9b",
+            r"The paragraph discusses neural barrier certificates. 其中 [[MATH: B_\theta(x)]] 是候选函数。",
         )
 
     def test_read_prepare_keeps_english_without_model_translation(self):
@@ -1121,6 +1122,20 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(prepared, "Plain English sentence for reading.")
         translate_call.assert_not_called()
         formula_call.assert_not_called()
+
+    def test_read_prepare_falls_back_to_local_formula_rules_when_ollama_fails(self):
+        with patch.object(
+            server,
+            "_call_ollama_formula_verbalization",
+            side_effect=RuntimeError("Cannot connect to Ollama"),
+        ) as formula_call:
+            prepared = server._call_ollama_read_prepare(
+                r"Compute $x^2$ and $\begin{matrix}a&b\\c&d\end{matrix}$.",
+                "qwen3:30b",
+            )
+
+        formula_call.assert_called_once()
+        self.assertEqual(prepared, "Compute x squared and formula omitted.")
 
     def test_formula_verbalize_uses_local_ollama(self):
         with patch.object(
@@ -1433,9 +1448,9 @@ class ApiTests(unittest.TestCase):
     def test_translate_health_reports_model_state(self):
         def fake_ollama_json(path):
             if path == "/api/tags":
-                return {"models": [{"name": "qwen3:14b"}, {"name": "translategemma:4b"}]}
+                return {"models": [{"name": "qwen3:14b"}, {"name": "qwen3.5:9b"}]}
             if path == "/api/ps":
-                return {"models": [{"name": "translategemma:4b"}]}
+                return {"models": [{"name": "qwen3.5:9b"}]}
             raise AssertionError(path)
 
         with patch.object(
@@ -1449,7 +1464,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         payload = response.json()
         self.assertEqual(payload["status"], "running")
-        self.assertEqual(payload["model"], "translategemma:4b")
+        self.assertEqual(payload["model"], "qwen3.5:9b")
         self.assertTrue(payload["ollama_reachable"])
         self.assertTrue(payload["model_available"])
         self.assertTrue(payload["model_running"])
@@ -1662,13 +1677,13 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(payload["source"], "lab-server")
 
     def test_translate_health_reports_pinned_model(self):
-        server.PINNED_OLLAMA_MODELS.add("translategemma:4b")
+        server.PINNED_OLLAMA_MODELS.add("qwen3.5:9b")
 
         def fake_ollama_json(path):
             if path == "/api/tags":
-                return {"models": [{"name": "translategemma:4b"}]}
+                return {"models": [{"name": "qwen3.5:9b"}]}
             if path == "/api/ps":
-                return {"models": [{"name": "translategemma:4b"}]}
+                return {"models": [{"name": "qwen3.5:9b"}]}
             raise AssertionError(path)
 
         with patch.object(
@@ -1945,7 +1960,6 @@ class ApiTests(unittest.TestCase):
 
     def test_health_reports_api_ready_before_tts_model_load(self):
         server.pipeline = None
-        server.british_pipeline = None
         server.actual_device = None
 
         response = self.client.get("/health")

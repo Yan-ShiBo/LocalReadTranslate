@@ -174,7 +174,6 @@ def test_stream_endpoint_returns_webm_headers(monkeypatch):
     FakeWebMEncoder.instances = []
     fake_pipeline = FakePipeline()
     monkeypatch.setattr(server, "pipeline", fake_pipeline)
-    monkeypatch.setattr(server, "british_pipeline", fake_pipeline)
     monkeypatch.setattr(
         server,
         "WebMOpusEncoder",
@@ -189,14 +188,13 @@ def test_stream_endpoint_returns_webm_headers(monkeypatch):
     assert response.headers["cache-control"] == "no-store"
     assert response.headers["x-audio-format"] == "webm-opus"
     assert response.content.startswith(b"\x1aE\xdf\xa3")
-    assert fake_pipeline.calls == [("Hello stream", "af_bella", 0.8)]
+    assert fake_pipeline.calls == [("Hello stream", "Vivian", 1.0)]
     assert FakeWebMEncoder.instances[-1].closed is True
 
 
 def test_stream_endpoint_rejects_format_query(monkeypatch):
     fake_pipeline = FakePipeline()
     monkeypatch.setattr(server, "pipeline", fake_pipeline)
-    monkeypatch.setattr(server, "british_pipeline", fake_pipeline)
     client = TestClient(server.app)
 
     response = client.post("/tts/stream?format=ogg", json={"text": "Hello"})
@@ -207,7 +205,6 @@ def test_stream_endpoint_rejects_format_query(monkeypatch):
 def test_stream_endpoint_returns_429_when_lock_is_busy(monkeypatch):
     fake_pipeline = FakePipeline()
     monkeypatch.setattr(server, "pipeline", fake_pipeline)
-    monkeypatch.setattr(server, "british_pipeline", fake_pipeline)
 
     async def exercise():
         await server.inference_lock.acquire()

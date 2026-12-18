@@ -657,9 +657,9 @@ test("assistant source view defaults to qwen3 30b instead of a listed 100b model
   assert.equal(view.selectedModel, "remote:project-server:qwen3:30b");
 });
 
-test("assistant read preparation is required only for CJK or formula-bearing text", () => {
+test("assistant read preparation is required only for formula-bearing text", () => {
   assert.equal(needsReadPreparation("A plain English paragraph."), false);
-  assert.equal(needsReadPreparation("需要朗读的中文"), true);
+  assert.equal(needsReadPreparation("需要朗读的中文"), false);
   assert.equal(needsReadPreparation("The result is $x^2$."), true);
   assert.equal(needsReadPreparation("Display: \\[x+y\\]."), true);
 });
@@ -691,7 +691,19 @@ test("document reading core stays behaviorally aligned with the userscript", () 
       ReadingCore.prepareTextForRead(fixture),
       WebReadingCore.prepareTextForRead(fixture)
     );
+    assert.equal(
+      ReadingCore.needsLlmReadPreparation(fixture),
+      WebReadingCore.needsLlmReadPreparation(fixture)
+    );
+    assert.deepEqual(
+      ReadingCore.prepareLocalReadPlan(fixture),
+      WebReadingCore.prepareLocalReadPlan(fixture)
+    );
   }
+  assert.equal(
+    ReadingCore.fallbackFormulaSpeech("\\frac{a}{b}"),
+    WebReadingCore.fallbackFormulaSpeech("\\frac{a}{b}")
+  );
   assert.equal(
     ReadingCore.verbalizeSimpleFormula("\\frac{a}{b}"),
     WebReadingCore.verbalizeSimpleFormula("\\frac{a}{b}")
@@ -1993,4 +2005,322 @@ test("WPS PDF ribbon creates and toggles one PDF task pane without redefining Ap
   }
   assert.equal(PDF_BUTTON_ID, "localReadTranslateShowPdfPane");
   assert.equal(PDF_ICON_URL, "/assets/icon-32.png");
+});
+
+test("WPS PDF reads hyphenated plain English without Ollama or formula recognition", async () => {
+  const { document, elements } = fakeTaskPaneDocument();
+  const spoken = [];
+  let recognizeCalls = 0;
+  let prepareReadCalls = 0;
+  let verbalizeCalls = 0;
+  const app = createTaskPaneApp({
+    document,
+    hostHint: "wps-pdf",
+    wpsApplication: {},
+    wpsPdfAdapterFactory() {
+      return {
+        capabilities: {
+          formulaTools: true,
+          convertFormula: false,
+          copyFormula: true,
+          requiresFormulaHealth: false,
+          formulaRecognition: true,
+          replaceSelectionText: false,
+        },
+        async readSelectionText() {
+          return "This is a real-time, non-linear method.";
+        },
+        async exportSelectionForLatex() {
+          return { source_format: "wps-pdf-selection", content: "This is a real-time, non-linear method." };
+        },
+      };
+    },
+    wpsAdapterFactory() {
+      throw new Error("Writer should not be selected");
+    },
+    officeAdapterFactory() {
+      throw new Error("Office should not be selected");
+    },
+    clientFactory() {
+      return {
+        async getTranslateHealth() {
+          return {
+            sources: [
+              { id: "local", name: "Local Ollama", kind: "local", configured: true, reachable: false, models: [] },
+            ],
+            available_model_options: [],
+          };
+        },
+        async getVoices() {
+          return {
+            default_voice: "af_bella",
+            default_speed: 0.8,
+            speeds: [0.8],
+            groups: [{ id: "american_female", label_zh: "美式女声", voices: [{ id: "af_bella", label_zh: "Bella" }] }],
+          };
+        },
+        async recognizePdfSelection() {
+          recognizeCalls += 1;
+          throw new Error("recognizePdfSelection should not run without Ollama");
+        },
+        async prepareRead() {
+          prepareReadCalls += 1;
+          throw new Error("prepareRead should not run for plain English");
+        },
+        async verbalizeFormulas() {
+          verbalizeCalls += 1;
+          throw new Error("verbalizeFormulas should not run for plain English");
+        },
+        async synthesizeSpeech(payload) {
+          spoken.push(payload.text);
+          return new Blob(["RIFF"], { type: "audio/wav" });
+        },
+      };
+    },
+    controller: {
+      async selectionAsLatex() {
+        recognizeCalls += 1;
+        throw new Error("selectionAsLatex should not run when Ollama is offline");
+      },
+      async copySelectionAsLatex() {
+        return { formula_count: 0, latex: "" };
+      },
+    },
+    async writeClipboard() {},
+    createObjectUrl() {
+      return "blob:wps-pdf-offline";
+    },
+    revokeObjectUrl() {},
+  });
+
+  await app.initialize();
+  assert.equal(elements["read-button"].disabled, false);
+
+  const result = await app.runAssistantAction("read");
+  assert.equal(recognizeCalls, 0);
+  assert.equal(prepareReadCalls, 0);
+  assert.equal(verbalizeCalls, 0);
+  assert.deepEqual(spoken, ["This is a real-time, non-linear method."]);
+  assert.equal(result.text, "This is a real-time, non-linear method.");
+});
+
+test("task pane reads English with formulas using local rules when Ollama is offline", async () => {
+  const { document, elements } = fakeTaskPaneDocument();
+  const spoken = [];
+  let prepareReadCalls = 0;
+  let verbalizeCalls = 0;
+  const app = createTaskPaneApp({
+    document,
+    hostHint: "wps",
+    wpsApplication: {},
+    wpsAdapterFactory() {
+      return {
+        async readSelectionText() {
+          return "Energy is $E = mc^2$ and matrix $\\begin{matrix}a&b\\\\c&d\\end{matrix}$.";
+        },
+      };
+    },
+    officeAdapterFactory() {
+      throw new Error("Office should not be selected");
+    },
+    clientFactory() {
+      return {
+        async getLatexHealth() {
+          return { available: true };
+        },
+        async getTranslateHealth() {
+          return {
+            sources: [
+              { id: "local", name: "Local Ollama", kind: "local", configured: true, reachable: false, models: [] },
+            ],
+            available_model_options: [],
+          };
+        },
+        async getVoices() {
+          return {
+            default_voice: "af_bella",
+            default_speed: 0.8,
+            speeds: [0.8],
+            groups: [{ id: "american_female", label_zh: "美式女声", voices: [{ id: "af_bella", label_zh: "Bella" }] }],
+          };
+        },
+        async prepareRead() {
+          prepareReadCalls += 1;
+          throw new Error("prepareRead should not run offline");
+        },
+        async verbalizeFormulas() {
+          verbalizeCalls += 1;
+          throw new Error("verbalizeFormulas should not run offline");
+        },
+        async synthesizeSpeech(payload) {
+          spoken.push(payload.text);
+          return new Blob(["RIFF"], { type: "audio/wav" });
+        },
+      };
+    },
+    controller: {
+      async convertSelectedLatex() {
+        return { formula_count: 0, warnings: [] };
+      },
+      async copySelectionAsLatex() {
+        return { formula_count: 0, latex: "" };
+      },
+    },
+    async writeClipboard() {},
+    async playAudioBlob() {
+      return true;
+    },
+  });
+
+  await app.initialize();
+  assert.equal(elements["read-button"].disabled, false);
+
+  await app.runAssistantAction("read");
+  assert.equal(prepareReadCalls, 0);
+  assert.equal(verbalizeCalls, 0);
+  assert.deepEqual(spoken, [
+    "Energy is",
+    "E equals mc squared",
+    "and matrix",
+    "formula omitted",
+  ]);
+  assert.equal(elements["operation-title"].textContent, "朗读完成");
+});
+
+test("task pane reads pure Chinese and mixed text directly without Ollama", async () => {
+  const { document, elements } = fakeTaskPaneDocument();
+  const spoken = [];
+  const app = createTaskPaneApp({
+    document,
+    hostHint: "wps",
+    wpsApplication: {},
+    wpsAdapterFactory() {
+      return {
+        async readSelectionText() {
+          return "这是一段支持 Qwen3-TTS 中英文混读的句子。";
+        },
+      };
+    },
+    officeAdapterFactory() {
+      throw new Error("Office should not be selected");
+    },
+    clientFactory() {
+      return {
+        async getLatexHealth() {
+          return { available: true };
+        },
+        async getTranslateHealth() {
+          return {
+            sources: [
+              { id: "local", name: "Local Ollama", kind: "local", configured: true, reachable: false, models: [] },
+            ],
+            available_model_options: [],
+          };
+        },
+        async getVoices() {
+          return {
+            default_voice: "Vivian",
+            default_speed: 1.0,
+            speeds: [1.0],
+            groups: [{ id: "chinese_female", label_zh: "中文女声", voices: [{ id: "Vivian", label_zh: "清亮年轻" }] }],
+          };
+        },
+        async prepareRead() {
+          throw new Error("prepareRead should not be called without formulas");
+        },
+        async synthesizeSpeech(payload) {
+          spoken.push(payload.text);
+          return new Blob(["RIFF"], { type: "audio/wav" });
+        },
+      };
+    },
+    controller: {
+      async convertSelectedLatex() {
+        return { formula_count: 0, warnings: [] };
+      },
+      async copySelectionAsLatex() {
+        return { formula_count: 0, latex: "" };
+      },
+    },
+    async writeClipboard() {},
+    createObjectUrl() {
+      return "blob:chinese-direct-read";
+    },
+    revokeObjectUrl() {},
+  });
+
+  await app.initialize();
+  await app.runAssistantAction("read");
+  assert.deepEqual(spoken, ["这是一段支持 Qwen3-TTS 中英文混读的句子。"]);
+  assert.equal(elements["speech-audio"].src, "blob:chinese-direct-read");
+});
+
+test("task pane falls back to local non-LLM rules when prepareRead fails mid-session", async () => {
+  const { document, elements } = fakeTaskPaneDocument();
+  const spoken = [];
+  const app = createTaskPaneApp({
+    document,
+    hostHint: "wps",
+    wpsApplication: {},
+    wpsAdapterFactory() {
+      return {
+        async readSelectionText() {
+          return "论文结论是 $x^2$ and energy is conserved.";
+        },
+      };
+    },
+    officeAdapterFactory() {
+      throw new Error("Office should not be selected");
+    },
+    clientFactory() {
+      return {
+        async getLatexHealth() {
+          return { available: true };
+        },
+        async getTranslateHealth() {
+          return {
+            sources: [
+              { id: "local", name: "Local Ollama", kind: "local", configured: true, reachable: true, models: [] },
+            ],
+            available_model_options: [
+              { value: "qwen3:8b", label: "qwen3:8b", source: "local", model: "qwen3:8b" },
+            ],
+          };
+        },
+        async getVoices() {
+          return {
+            default_voice: "af_bella",
+            default_speed: 0.8,
+            speeds: [0.8],
+            groups: [{ id: "american_female", label_zh: "美式女声", voices: [{ id: "af_bella", label_zh: "Bella" }] }],
+          };
+        },
+        async prepareRead() {
+          throw new Error("Cannot connect to Ollama");
+        },
+        async synthesizeSpeech(payload) {
+          spoken.push(payload.text);
+          return new Blob(["RIFF"], { type: "audio/wav" });
+        },
+      };
+    },
+    controller: {
+      async convertSelectedLatex() {
+        return { formula_count: 0, warnings: [] };
+      },
+      async copySelectionAsLatex() {
+        return { formula_count: 0, latex: "" };
+      },
+    },
+    async writeClipboard() {},
+    createObjectUrl() {
+      return "blob:mid-session-fallback";
+    },
+    revokeObjectUrl() {},
+  });
+
+  await app.initialize();
+  await app.runAssistantAction("read");
+  assert.deepEqual(spoken, ["论文结论是 formula: x squared and energy is conserved."]);
+  assert.equal(elements["speech-audio"].src, "blob:mid-session-fallback");
 });

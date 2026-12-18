@@ -42,6 +42,55 @@ def pcm_f32le_bytes(audio: np.ndarray) -> bytes:
         raise AudioEncodingError("PCM conversion failed") from error
 
 
+def time_stretch_pcm(
+    audio: np.ndarray,
+    sample_rate: int,
+    speed: float,
+) -> np.ndarray:
+    samples = np.ascontiguousarray(audio, dtype=np.float32).reshape(-1)
+    rate = float(speed)
+    if samples.size == 0 or abs(rate - 1.0) < 1e-3:
+        return samples
+    if rate < 0.5 or rate > 2.0:
+        raise AudioEncodingError("Unsupported playback speed")
+
+    try:
+        timeout = max(30.0, len(samples) / max(sample_rate, 1) * 2 + 10)
+        completed = subprocess.run(
+            [
+                ffmpeg_executable(),
+                "-v",
+                "error",
+                "-f",
+                "f32le",
+                "-ar",
+                str(sample_rate),
+                "-ac",
+                "1",
+                "-i",
+                "pipe:0",
+                "-filter:a",
+                f"atempo={rate:.4f}",
+                "-f",
+                "f32le",
+                "-ar",
+                str(sample_rate),
+                "-ac",
+                "1",
+                "pipe:1",
+            ],
+            input=pcm_f32le_bytes(samples),
+            capture_output=True,
+            timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception as error:
+        raise AudioEncodingError("Audio speed adjustment failed") from error
+    if completed.returncode != 0 or not completed.stdout:
+        raise AudioEncodingError("Audio speed adjustment failed")
+    return np.frombuffer(completed.stdout, dtype="<f4").copy()
+
+
 def encode_ogg_opus(
     audio: np.ndarray,
     sample_rate: int,

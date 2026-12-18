@@ -1,47 +1,47 @@
 {
-  "default_voice": "af_bella",
-  "default_speed": 0.8,
+  "default_voice": "Vivian",
+  "default_speed": 1.0,
   "speeds": [0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2],
   "groups": [
     {
-      "id": "american_female",
-      "label_en": "American Female",
-      "label_zh": "美式女声",
-      "lang_code": "a",
+      "id": "chinese_female",
+      "label_en": "Chinese Female",
+      "label_zh": "中文女声",
+      "lang_code": "zh",
       "voices": [
-        {"id": "af_bella", "label_en": "Sweet", "label_zh": "甜美"},
-        {"id": "af_heart", "label_en": "Warm", "label_zh": "温暖"},
-        {"id": "af_sky", "label_en": "Bright", "label_zh": "明亮活泼"},
-        {"id": "af_nova", "label_en": "Clear", "label_zh": "自然清晰"},
-        {"id": "af_jessica", "label_en": "Professional", "label_zh": "专业"},
-        {"id": "af_alloy", "label_en": "Neutral", "label_zh": "中性"},
-        {"id": "af_aoede", "label_en": "Elegant", "label_zh": "典雅"},
-        {"id": "af_kore", "label_en": "Crisp", "label_zh": "清脆"},
-        {"id": "af_nicole", "label_en": "Soft", "label_zh": "柔和"},
-        {"id": "af_river", "label_en": "Smooth", "label_zh": "流畅"}
+        {"id": "Vivian", "label_en": "Bright Young", "label_zh": "清亮年轻"},
+        {"id": "Serena", "label_en": "Warm Gentle", "label_zh": "温柔亲切"}
       ]
     },
     {
-      "id": "american_male",
-      "label_en": "American Male",
-      "label_zh": "美式男声",
-      "lang_code": "a",
+      "id": "chinese_male",
+      "label_en": "Chinese Male",
+      "label_zh": "中文男声",
+      "lang_code": "zh",
       "voices": [
-        {"id": "am_adam", "label_en": "Clear", "label_zh": "年轻清晰"},
-        {"id": "am_liam", "label_en": "Warm", "label_zh": "温暖阳光"},
-        {"id": "am_michael", "label_en": "Mature", "label_zh": "成熟稳重"},
-        {"id": "am_eric", "label_en": "Energetic", "label_zh": "活力感"},
-        {"id": "am_echo", "label_en": "Natural", "label_zh": "自然流畅"},
-        {"id": "am_fenrir", "label_en": "Deep", "label_zh": "低沉有力"}
+        {"id": "Uncle_Fu", "label_en": "Mellow Deep", "label_zh": "沉稳醇厚"},
+        {"id": "Dylan", "label_en": "Beijing Clear", "label_zh": "北京清朗"},
+        {"id": "Eric", "label_en": "Sichuan Lively", "label_zh": "成都明快"}
       ]
     },
     {
-      "id": "british_female",
-      "label_en": "British Female",
-      "label_zh": "英式女声",
-      "lang_code": "b",
+      "id": "english_male",
+      "label_en": "English Male",
+      "label_zh": "英文男声",
+      "lang_code": "en",
       "voices": [
-        {"id": "bf_emma", "label_en": "British", "label_zh": "标准英式"}
+        {"id": "Ryan", "label_en": "Dynamic", "label_zh": "活力节奏"},
+        {"id": "Aiden", "label_en": "Sunny American", "label_zh": "阳光美式"}
+      ]
+    },
+    {
+      "id": "multilingual_female",
+      "label_en": "Multilingual Female",
+      "label_zh": "多语女声",
+      "lang_code": "auto",
+      "voices": [
+        {"id": "Ono_Anna", "label_en": "Japanese Playful", "label_zh": "日语俏皮"},
+        {"id": "Sohee", "label_en": "Korean Warm", "label_zh": "韩语温暖"}
       ]
     }
   ]

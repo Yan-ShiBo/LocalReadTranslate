@@ -13,6 +13,7 @@ from audio_encoding import (
     encode_ogg_opus,
     ffmpeg_executable,
     pcm_f32le_bytes,
+    time_stretch_pcm,
     validate_ffmpeg,
 )
 
@@ -279,6 +280,22 @@ def test_webm_encoder_streams_ebml_and_opus():
         encoder.wait()
     finally:
         encoder.close()
+
+
+def test_time_stretch_pcm_adjusts_duration_with_ffmpeg():
+    sample_rate = 24000
+    t = np.arange(sample_rate // 2, dtype=np.float32) / sample_rate
+    audio = (0.2 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+
+    unchanged = time_stretch_pcm(audio, sample_rate, 1.0)
+    np.testing.assert_array_equal(unchanged, audio)
+
+    faster = time_stretch_pcm(audio, sample_rate, 1.2)
+    slower = time_stretch_pcm(audio, sample_rate, 0.8)
+    assert faster.dtype == np.float32
+    assert slower.dtype == np.float32
+    assert len(faster) < len(audio)
+    assert len(slower) > len(audio)
 
     assert content.startswith(b"\x1aE\xdf\xa3")
     assert b"OpusHead" in content
@@ -663,3 +680,19 @@ def test_webm_encoder_rejects_writes_after_input_close():
             encoder.write(np.zeros(1, dtype=np.float32))
     finally:
         encoder.close()
+
+
+def test_time_stretch_pcm_adjusts_duration_with_ffmpeg():
+    sample_rate = 24000
+    t = np.arange(sample_rate // 2, dtype=np.float32) / sample_rate
+    audio = (0.2 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+
+    unchanged = time_stretch_pcm(audio, sample_rate, 1.0)
+    np.testing.assert_array_equal(unchanged, audio)
+
+    faster = time_stretch_pcm(audio, sample_rate, 1.2)
+    slower = time_stretch_pcm(audio, sample_rate, 0.8)
+    assert faster.dtype == np.float32
+    assert slower.dtype == np.float32
+    assert len(faster) < len(audio)
+    assert len(slower) > len(audio)

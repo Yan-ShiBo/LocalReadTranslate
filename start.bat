@@ -8,15 +8,6 @@ echo    Local Read & Translate Server
 echo ========================================
 echo.
 
-:: Check eSpeak-NG
-where espeak-ng >nul 2>nul
-if errorlevel 1 (
-    echo [ERROR] eSpeak-NG not found!
-    echo         Please run setup.bat first.
-    pause
-    exit /b 1
-)
-
 set "CONDA_ENV=kokoro-tts"
 set "PYTHON_EXE="
 

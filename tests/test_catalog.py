@@ -20,7 +20,7 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(len(voice_ids), len(set(voice_ids)))
         self.assertIn(catalog["default_voice"], voice_ids)
         self.assertIn(catalog["default_speed"], catalog["speeds"])
-        self.assertEqual(len(voice_ids), 17)
+        self.assertEqual(len(voice_ids), 9)
 
     def test_userscript_generated_catalog_matches_source(self):
         catalog = tts_catalog.load_catalog()

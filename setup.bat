@@ -20,14 +20,7 @@ if errorlevel 1 (
     goto :fail
 )
 
-where espeak-ng >nul 2>nul
-if errorlevel 1 (
-    echo [ERROR] eSpeak-NG was not found in PATH.
-    echo         Install it from:
-    echo         https://github.com/espeak-ng/espeak-ng/releases
-    goto :fail
-)
-echo [OK] Conda and eSpeak-NG are available.
+echo [OK] Conda is available.
 echo.
 
 echo [1/5] Checking Conda environment...
@@ -69,7 +62,7 @@ if errorlevel 1 (
     goto :fail
 )
 
-call conda run -n "%ENV_NAME%" python -E -c "import fastapi, imageio_ffmpeg, kokoro, paramiko, PIL, pystray, soundfile, torch; print('[OK] Imports passed. CUDA:', torch.cuda.is_available())"
+call conda run -n "%ENV_NAME%" python -E -c "import fastapi, imageio_ffmpeg, modelscope, paramiko, PIL, pystray, qwen_tts, soundfile, torch; print('[OK] Imports passed. CUDA:', torch.cuda.is_available())"
 if errorlevel 1 (
     echo [ERROR] Import verification failed.
     goto :fail

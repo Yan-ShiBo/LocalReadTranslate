@@ -1,5 +1,6 @@
-# Kokoro TTS 模型
-kokoro==0.9.4
+# Qwen3-TTS 模型
+qwen-tts==0.1.1
+modelscope
 
 # API 服务器
 fastapi==0.136.3

@@ -714,7 +714,6 @@ class TrayApp:
             self._update_icon("yellow", f"{APP_NAME} - Starting...")
 
             env = os.environ.copy()
-            self.ensure_remote_ollama_tunnel()
             env["PYTHONIOENCODING"] = "utf-8"
             env["KOKORO_HOST"] = DEFAULT_HOST
             env["KOKORO_PORT"] = str(DEFAULT_PORT)
@@ -838,7 +837,7 @@ class TrayApp:
         self.remote_tunnel = None
         self.remote_tunnel_local_port = None
 
-    def ensure_remote_ollama_tunnel(self):
+    def ensure_remote_ollama_tunnel(self, notify_error=False):
         remote = self.settings.get("remote_ollama") or {}
         if not remote.get("enabled"):
             return False
@@ -866,7 +865,10 @@ class TrayApp:
         except Exception as error:
             if tunnel is not None:
                 tunnel.stop()
-            self.show_error("Remote Service", str(error))
+            if notify_error:
+                self.show_error("Remote Service", str(error))
+            else:
+                print(f"[{APP_NAME}] Remote Service skipped: {error}")
             return False
 
     def connect_remote_ollama(self, remote_settings=None):
